@@ -721,6 +721,7 @@ func cmdConfig(args []string) error {
 			{"open_delta", kb.OpenDelta},
 			{"tag", kb.Tag},
 			{"preset", kb.Preset},
+			{"projects", kb.Projects},
 			{"group", kb.Group},
 			{"filter", kb.Filter},
 			{"show_archived", kb.ShowArchived},
@@ -729,6 +730,8 @@ func cmdConfig(args []string) error {
 			{"help", kb.Help},
 			{"up", kb.Up},
 			{"down", kb.Down},
+			{"left", kb.Left},
+			{"right", kb.Right},
 			{"toggle_group", kb.ToggleGroup},
 			{"quit", kb.Quit},
 		} {

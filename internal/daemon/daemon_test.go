@@ -17,10 +17,11 @@ import (
 )
 
 type fakeMux struct {
-	mu       sync.Mutex
-	tabs     map[string]string
-	closed   []string
-	lastSpec mux.TabSpec
+	mu          sync.Mutex
+	tabs        map[string]string
+	closed      []string
+	lastSpec    mux.TabSpec
+	openedPanes []mux.PaneSpec
 }
 
 func newFakeMux() *fakeMux {
@@ -55,6 +56,26 @@ func (f *fakeMux) lastTabSpec() mux.TabSpec {
 		}
 	}
 	return copied
+}
+func (f *fakeMux) OpenPane(_ context.Context, spec mux.PaneSpec) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	copied := spec
+	if spec.Env != nil {
+		copied.Env = make(map[string]string, len(spec.Env))
+		for k, v := range spec.Env {
+			copied.Env[k] = v
+		}
+	}
+	f.openedPanes = append(f.openedPanes, copied)
+	return nil
+}
+func (f *fakeMux) getOpenedPanes() []mux.PaneSpec {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]mux.PaneSpec, len(f.openedPanes))
+	copy(out, f.openedPanes)
+	return out
 }
 func (f *fakeMux) FocusTab(_ context.Context, _ mux.TabHandle) error { return nil }
 func (f *fakeMux) CloseTab(_ context.Context, h mux.TabHandle) error {
@@ -677,8 +698,22 @@ esac
 	if spec.Env["WT_DIRS"] != mnt1+":"+mnt2 {
 		t.Fatalf("WT_DIRS = %q, want %q", spec.Env["WT_DIRS"], mnt1+":"+mnt2)
 	}
+	dirsFile := spec.Env["DELTA_MUX_DIRS_FILE"]
+	if dirsFile == "" {
+		t.Fatal("expected DELTA_MUX_DIRS_FILE in tab env")
+	}
+	rawDirs, err := os.ReadFile(dirsFile)
+	if err != nil {
+		t.Fatalf("read dirs file: %v", err)
+	}
+	if string(rawDirs) != mnt1+"\n"+mnt2+"\n" {
+		t.Fatalf("initial dirs file = %q, want %q", string(rawDirs), mnt1+"\n"+mnt2+"\n")
+	}
+	if spec.ShimDir == "" || len(spec.CDPathDirs) == 0 {
+		t.Fatalf("expected ShimDir and CDPathDirs populated on TabSpec: %+v", spec)
+	}
 
-	// 2. Attach a 3rd repo dynamically -> remounts and surfaces notice since tab is open.
+	// 2. Attach a 3rd repo dynamically -> remounts, updates live .dirs file, and surfaces notice.
 	var attached ActionNodeResponse
 	if err := client.PostJSON(ctx, "/api/worktrees/"+created.Node.Node.ID+"/attach", AttachRepoRequest{
 		RepoPath: repo3Dir,
@@ -688,8 +723,51 @@ esac
 	if len(attached.Node.Node.Worktrees) != 3 {
 		t.Fatalf("expected 3 attached worktrees, got %+v", attached.Node.Node.Worktrees)
 	}
-	if !strings.Contains(attached.Notice, "--add-dir") {
-		t.Fatalf("expected tab restart notice on attach while tab open, got %q", attached.Notice)
+	if !strings.Contains(attached.Notice, "open a pane") {
+		t.Fatalf("expected open-pane / shim notice on attach while tab open, got %q", attached.Notice)
+	}
+	rawDirs, err = os.ReadFile(dirsFile)
+	if err != nil {
+		t.Fatalf("read dirs file after attach: %v", err)
+	}
+	if string(rawDirs) != mnt1+"\n"+mnt2+"\n"+mnt3+"\n" {
+		t.Fatalf("dirs file after attach = %q, want 3 dirs", string(rawDirs))
+	}
+
+	// 2b. Open a project pane for the newly attached 3rd repo while tab is open.
+	var paneResp ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees/"+created.Node.Node.ID+"/pane", OpenProjectPaneRequest{
+		RepoName: "FastGPT",
+	}, &paneResp); err != nil {
+		t.Fatalf("open project pane failed: %v", err)
+	}
+	if !paneResp.TabOpened {
+		t.Fatalf("expected TabOpened=true for open project pane, got %+v", paneResp)
+	}
+	panes := fm.getOpenedPanes()
+	if len(panes) != 1 || panes[0].PaneName != "FastGPT" || panes[0].WorkDir != mnt3 || panes[0].Env["DELTA_MUX_DIRS_FILE"] != dirsFile {
+		t.Fatalf("unexpected opened panes: %+v", panes)
+	}
+
+	// 2c. When tab is closed: opening pane for primary opens tab without duplicate pane;
+	// opening pane for secondary opens tab + secondary pane.
+	_ = fm.CloseTab(ctx, mux.TabHandle{Name: created.Node.Node.TabName})
+	if err := client.PostJSON(ctx, "/api/worktrees/"+created.Node.Node.ID+"/pane", OpenProjectPaneRequest{
+		RepoName: "agy-delta",
+	}, &paneResp); err != nil {
+		t.Fatalf("open primary pane when tab closed failed: %v", err)
+	}
+	if len(fm.getOpenedPanes()) != 1 {
+		t.Fatalf("opening primary when tab closed should not spawn extra pane, got %d panes", len(fm.getOpenedPanes()))
+	}
+	_ = fm.CloseTab(ctx, mux.TabHandle{Name: created.Node.Node.TabName})
+	if err := client.PostJSON(ctx, "/api/worktrees/"+created.Node.Node.ID+"/pane", OpenProjectPaneRequest{
+		RepoName: "delta-mux",
+	}, &paneResp); err != nil {
+		t.Fatalf("open secondary pane when tab closed failed: %v", err)
+	}
+	if got := fm.getOpenedPanes(); len(got) != 2 || got[1].PaneName != "delta-mux" || got[1].WorkDir != mnt2 {
+		t.Fatalf("expected secondary pane opened after reopening tab, got %+v", got)
 	}
 
 	// 3. Duplicate attach must fail cleanly.
@@ -699,7 +777,7 @@ esac
 		t.Fatal("expected duplicate attach to fail")
 	}
 
-	// 4. Detach 2 repos leaving 1, then verify detaching the sole remaining repo is rejected.
+	// 4. Detach 2 repos leaving 1 (verifying live .dirs updates), then verify detaching the sole remaining repo is rejected.
 	var det1 ActionNodeResponse
 	if err := client.PostJSON(ctx, "/api/worktrees/"+created.Node.Node.ID+"/detach", DetachRepoRequest{
 		RepoName: "FastGPT",
@@ -708,6 +786,10 @@ esac
 	}
 	if len(det1.Node.Node.Worktrees) != 2 {
 		t.Fatalf("expected 2 worktrees after detach, got %+v", det1.Node.Node.Worktrees)
+	}
+	rawDirs, _ = os.ReadFile(dirsFile)
+	if string(rawDirs) != mnt1+"\n"+mnt2+"\n" {
+		t.Fatalf("dirs file after detach FastGPT = %q", string(rawDirs))
 	}
 	var det2 ActionNodeResponse
 	if err := client.PostJSON(ctx, "/api/worktrees/"+created.Node.Node.ID+"/detach", DetachRepoRequest{
@@ -722,6 +804,14 @@ esac
 		RepoName: "agy-delta",
 	}, nil); err == nil {
 		t.Fatal("expected detaching sole remaining repo to fail")
+	}
+
+	// 5. Archiving cleans up the node's .dirs file.
+	if err := client.PostJSON(ctx, "/api/worktrees/"+created.Node.Node.ID+"/archive", map[string]any{}, nil); err != nil {
+		t.Fatalf("archive failed: %v", err)
+	}
+	if _, err := os.Stat(dirsFile); !os.IsNotExist(err) {
+		t.Fatalf("expected dirs file removed on archive, stat err=%v", err)
 	}
 
 	cancel()

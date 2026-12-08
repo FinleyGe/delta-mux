@@ -377,6 +377,7 @@ const (
 	projectsActionClose
 	projectsActionAttach
 	projectsActionDetach
+	projectsActionOpenPane
 )
 
 type projectsAction struct {
@@ -425,18 +426,22 @@ func initProjectsModal(nv daemon.NodeView, allRepos []daemon.RepoSuggestion) pro
 	ri.Width = 50
 	styleTextInput(&ri)
 
+	focus := 1
+	if len(attached) > 1 {
+		focus = 0
+	}
 	st := projectsModalState{
 		node:       nv,
 		attached:   attached,
 		candidates: cands,
 		candIdx:    0,
-		focus:      1,
+		focus:      focus,
 		repoInput:  ri,
 	}
 	if len(cands) > 0 {
 		st.repoInput.SetValue(cands[0].Path)
 	}
-	st.repoInput.Focus()
+	st.applyFocus()
 	return st
 }
 
@@ -472,6 +477,16 @@ func (s *projectsModalState) update(msg tea.KeyMsg) (projectsAction, tea.Cmd) {
 		case "down", "j":
 			if s.attachedIdx < len(s.attached)-1 {
 				s.attachedIdx++
+			}
+			return projectsAction{kind: projectsActionNone}, nil
+		case "enter":
+			if s.attachedIdx >= 0 && s.attachedIdx < len(s.attached) {
+				target := s.attached[s.attachedIdx]
+				return projectsAction{
+					kind:        projectsActionOpenPane,
+					worktreeRef: target.WorktreeRef,
+					repoName:    target.RepoName,
+				}, nil
 			}
 			return projectsAction{kind: projectsActionNone}, nil
 		case "d", "x", "backspace", "delete":
@@ -529,7 +544,7 @@ func (s projectsModalState) view() string {
 	b.WriteString(styleMuted.Render(fmt.Sprintf("Worktree: %s (%d attached)", s.node.Node.Name, len(s.attached))))
 	b.WriteString("\n\n")
 
-	b.WriteString(fieldLabel("Attached Projects", s.focus == 0) + styleMuted.Render("  (↑/↓ select · d detach)") + "\n")
+	b.WriteString(fieldLabel("Attached Projects", s.focus == 0) + styleMuted.Render("  (↑/↓ select · Enter open pane · d detach)") + "\n")
 	for i, wt := range s.attached {
 		role := ""
 		if i == 0 {
@@ -567,7 +582,7 @@ func (s projectsModalState) view() string {
 		b.WriteString("\n" + styleWarn.Render("  "+s.inlineNotice) + "\n")
 	}
 	b.WriteString("\n")
-	b.WriteString(styleMuted.Render("Tab switch section  ·  Enter attach  ·  d detach  ·  Esc close"))
+	b.WriteString(styleMuted.Render("Tab switch section  ·  Enter open pane / attach  ·  d detach  ·  Esc close"))
 	return styleModal.Render(b.String())
 }
 
@@ -1001,11 +1016,12 @@ func renderHelpModal(snap daemon.StateSnapshot, maxW, maxH int) string {
 		{config.FormatKeys(kb.OpenDelta), "Open thread in Delta Desktop"},
 		{config.FormatKeys(kb.Tag), "Edit tag / group"},
 		{config.FormatKeys(kb.Preset), "Switch worktree startup preset"},
-		{config.FormatKeys(kb.Projects), "Attach / detach project repos"},
+		{config.FormatKeys(kb.Projects), "Manage / switch attached projects"},
 	}
 
 	navItems := []bindItem{
-		{config.FormatKeys(kb.Up) + ", " + config.FormatKeys(kb.Down), "Move selection up / down"},
+		{config.FormatKeys(kb.Up) + ", " + config.FormatKeys(kb.Down), "Move up / down in current level"},
+		{config.FormatKeys(kb.Left) + ", " + config.FormatKeys(kb.Right), "Go up a level / enter child level"},
 		{config.FormatKeys(kb.ToggleGroup), "Collapse / expand group"},
 		{config.FormatKeys(kb.Group), "Toggle grouping (Tag ↔ Repo)"},
 		{config.FormatKeys(kb.Filter), "Filter worktrees"},

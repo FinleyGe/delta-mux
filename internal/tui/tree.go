@@ -32,10 +32,12 @@ const (
 
 // TreeRow is one flattened visible line item in the sidebar tree.
 type TreeRow struct {
-	Kind       RowKind
-	GroupKey   string
-	GroupCount int
-	Collapsed  bool
+	Kind        RowKind
+	GroupKey    string
+	GroupCount  int
+	Collapsed   bool
+	ParentIdx   int
+	HasChildren bool
 
 	View       daemon.NodeView
 	Depth      int
@@ -157,15 +159,18 @@ func BuildTreeRows(nodes []daemon.NodeView, mode GroupMode, collapsed map[string
 	})
 
 	var rows []TreeRow
-	var appendSubtree func(nv daemon.NodeView, depth int, prefix string)
-	appendSubtree = func(nv daemon.NodeView, depth int, prefix string) {
-		rows = append(rows, TreeRow{
-			Kind:       RowNode,
-			View:       nv,
-			Depth:      depth,
-			TreePrefix: prefix,
-		})
+	var appendSubtree func(nv daemon.NodeView, parentIdx, depth int, prefix string)
+	appendSubtree = func(nv daemon.NodeView, parentIdx, depth int, prefix string) {
 		kids := filterKids(childrenMap[nv.Node.ID], includeID)
+		myIdx := len(rows)
+		rows = append(rows, TreeRow{
+			Kind:        RowNode,
+			ParentIdx:   parentIdx,
+			HasChildren: len(kids) > 0,
+			View:        nv,
+			Depth:       depth,
+			TreePrefix:  prefix,
+		})
 		for i, ch := range kids {
 			isLast := i == len(kids)-1
 			branch := "├─ "
@@ -177,9 +182,9 @@ func BuildTreeRows(nodes []daemon.NodeView, mode GroupMode, collapsed map[string
 			nextPrefix := prefix + branch
 			if depth == 0 {
 				nextPrefix = branch
-				appendSubtreeWithBase(ch, depth+1, nextPrefix, childIndent, childrenMap, includeID, &rows)
+				appendSubtreeWithBase(ch, myIdx, depth+1, nextPrefix, childIndent, childrenMap, includeID, &rows)
 			} else {
-				appendSubtreeWithBase(ch, depth+1, nextPrefix, prefix+childIndent, childrenMap, includeID, &rows)
+				appendSubtreeWithBase(ch, myIdx, depth+1, nextPrefix, prefix+childIndent, childrenMap, includeID, &rows)
 			}
 		}
 	}
@@ -192,17 +197,20 @@ func BuildTreeRows(nodes []daemon.NodeView, mode GroupMode, collapsed map[string
 			totalInGroup += countIncluded(r.Node.ID, childrenMap, includeID)
 		}
 		isCollapsed := collapsed[gk] && filterLower == ""
+		groupIdx := len(rows)
 		rows = append(rows, TreeRow{
-			Kind:       RowGroup,
-			GroupKey:   gk,
-			GroupCount: totalInGroup,
-			Collapsed:  isCollapsed,
+			Kind:        RowGroup,
+			GroupKey:    gk,
+			GroupCount:  totalInGroup,
+			Collapsed:   isCollapsed,
+			ParentIdx:   -1,
+			HasChildren: totalInGroup > 0,
 		})
 		if isCollapsed {
 			continue
 		}
 		for _, r := range roots {
-			appendSubtree(r, 0, "")
+			appendSubtree(r, groupIdx, 0, "")
 		}
 	}
 	return rows
@@ -210,6 +218,7 @@ func BuildTreeRows(nodes []daemon.NodeView, mode GroupMode, collapsed map[string
 
 func appendSubtreeWithBase(
 	nv daemon.NodeView,
+	parentIdx int,
 	depth int,
 	linePrefix string,
 	childBase string,
@@ -217,13 +226,16 @@ func appendSubtreeWithBase(
 	includeID map[string]bool,
 	rows *[]TreeRow,
 ) {
-	*rows = append(*rows, TreeRow{
-		Kind:       RowNode,
-		View:       nv,
-		Depth:      depth,
-		TreePrefix: linePrefix,
-	})
 	kids := filterKids(childrenMap[nv.Node.ID], includeID)
+	myIdx := len(*rows)
+	*rows = append(*rows, TreeRow{
+		Kind:        RowNode,
+		ParentIdx:   parentIdx,
+		HasChildren: len(kids) > 0,
+		View:        nv,
+		Depth:       depth,
+		TreePrefix:  linePrefix,
+	})
 	for i, ch := range kids {
 		isLast := i == len(kids)-1
 		branch := "├─ "
@@ -232,8 +244,81 @@ func appendSubtreeWithBase(
 			branch = "└─ "
 			nextBase = childBase + "   "
 		}
-		appendSubtreeWithBase(ch, depth+1, childBase+branch, nextBase, childrenMap, includeID, rows)
+		appendSubtreeWithBase(ch, myIdx, depth+1, childBase+branch, nextBase, childrenMap, includeID, rows)
 	}
+}
+
+// MoveSiblingDown returns the index of the next sibling sharing the same parent as rows[cur],
+// or cur if already at the last sibling in this level.
+func MoveSiblingDown(rows []TreeRow, cur int) int {
+	if cur < 0 || cur >= len(rows) {
+		return cur
+	}
+	parent := rows[cur].ParentIdx
+	for i := cur + 1; i < len(rows); i++ {
+		if rows[i].ParentIdx == parent {
+			return i
+		}
+		if parent != -1 {
+			// Stopped leaving our parent's subtree once we reach another group or a shallower node.
+			if rows[i].Kind == RowGroup {
+				break
+			}
+			if rows[cur].Kind == RowNode && rows[i].Depth < rows[cur].Depth {
+				break
+			}
+		}
+	}
+	return cur
+}
+
+// MoveSiblingUp returns the index of the previous sibling sharing the same parent as rows[cur],
+// or cur if already at the first sibling in this level.
+func MoveSiblingUp(rows []TreeRow, cur int) int {
+	if cur < 0 || cur >= len(rows) {
+		return cur
+	}
+	parent := rows[cur].ParentIdx
+	for i := cur - 1; i >= 0; i-- {
+		if rows[i].ParentIdx == parent {
+			return i
+		}
+		if i == parent {
+			break
+		}
+	}
+	return cur
+}
+
+// FirstChildIndex returns the index of the first direct visible child of rows[cur].
+func FirstChildIndex(rows []TreeRow, cur int) (int, bool) {
+	if cur < 0 || cur >= len(rows) {
+		return cur, false
+	}
+	for i := cur + 1; i < len(rows); i++ {
+		if rows[i].ParentIdx == cur {
+			return i, true
+		}
+		if rows[i].Kind == RowGroup {
+			break
+		}
+		if rows[cur].Kind == RowNode && rows[i].Depth <= rows[cur].Depth {
+			break
+		}
+	}
+	return cur, false
+}
+
+// ParentIndex returns the index of the parent row of rows[cur], if any.
+func ParentIndex(rows []TreeRow, cur int) (int, bool) {
+	if cur < 0 || cur >= len(rows) {
+		return cur, false
+	}
+	p := rows[cur].ParentIdx
+	if p >= 0 && p < len(rows) {
+		return p, true
+	}
+	return cur, false
 }
 
 func filterKids(kids []daemon.NodeView, includeID map[string]bool) []daemon.NodeView {

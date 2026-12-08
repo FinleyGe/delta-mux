@@ -239,6 +239,26 @@ func LauncherDir(dataDir string) string {
 	return filepath.Join(dataDir, "launchers")
 }
 
+// ShimDir returns the directory storing tab-local wrapper shims (e.g. agy, claude).
+func ShimDir(dataDir string) string {
+	return filepath.Join(dataDir, "shims")
+}
+
+// ShellInitDir returns the directory storing tab-local shell init helpers (zsh/bash).
+func ShellInitDir(dataDir string) string {
+	return filepath.Join(dataDir, "shell")
+}
+
+// NodeEnvDir returns the directory storing per-node dynamic environment state files.
+func NodeEnvDir(dataDir string) string {
+	return filepath.Join(dataDir, "env")
+}
+
+// NodeDirsFile returns the newline-delimited list of mounted worktree dirs for a node.
+func NodeDirsFile(dataDir, nodeID string) string {
+	return filepath.Join(NodeEnvDir(dataDir), nodeID+".dirs")
+}
+
 // Open initializes the data directory and loads existing state.json if present.
 func Open(dataDir string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {

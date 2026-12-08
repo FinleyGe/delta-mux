@@ -167,9 +167,14 @@ func (m Model) fetchStateCmd() tea.Cmd {
 
 func (m *Model) rebuildRows(keepSelectID string) {
 	selectedID := keepSelectID
+	selectedGroupKey := ""
 	if selectedID == "" {
-		if nv, ok := m.selectedNode(); ok {
-			selectedID = nv.Node.ID
+		if r, ok := m.selectedRow(); ok {
+			if r.Kind == RowNode {
+				selectedID = r.View.Node.ID
+			} else if r.Kind == RowGroup {
+				selectedGroupKey = r.GroupKey
+			}
 		}
 	}
 	m.rows = BuildTreeRows(m.state.Nodes, m.groupMode, m.collapsed, m.filterInput.Value(), m.showArchived)
@@ -186,6 +191,14 @@ func (m *Model) rebuildRows(keepSelectID string) {
 			}
 		}
 	}
+	if selectedGroupKey != "" {
+		for i, r := range m.rows {
+			if r.Kind == RowGroup && r.GroupKey == selectedGroupKey {
+				m.cursor = i
+				return
+			}
+		}
+	}
 	if m.cursor >= len(m.rows) {
 		m.cursor = len(m.rows) - 1
 	}
@@ -193,7 +206,7 @@ func (m *Model) rebuildRows(keepSelectID string) {
 		m.cursor = 0
 	}
 	// On initial load, land on the first worktree node rather than group header.
-	if selectedID == "" && m.cursor == 0 && len(m.rows) > 1 && m.rows[0].Kind == RowGroup {
+	if selectedID == "" && selectedGroupKey == "" && m.cursor == 0 && len(m.rows) > 1 && m.rows[0].Kind == RowGroup {
 		m.cursor = 1
 	}
 }
@@ -445,6 +458,12 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.busy = true
 			m.busyLabel = fmt.Sprintf("Detaching %s...", action.repoName)
 			return m, tea.Batch(m.spinner.Tick, m.detachRepoCmd(nodeID, action.worktreeRef, action.repoName))
+		case projectsActionOpenPane:
+			nodeID := m.projectsModal.node.Node.ID
+			m.modal = modalNone
+			m.busy = true
+			m.busyLabel = fmt.Sprintf("Opening %s pane...", action.repoName)
+			return m, tea.Batch(m.spinner.Tick, m.openProjectPaneCmd(nodeID, action.worktreeRef, action.repoName))
 		}
 		return m, cmd
 
@@ -640,14 +659,39 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case config.MatchKey(key, kb.Down):
-		if m.cursor < len(m.rows)-1 {
-			m.cursor++
-		}
+		m.cursor = MoveSiblingDown(m.rows, m.cursor)
 		return m, nil
 
 	case config.MatchKey(key, kb.Up):
-		if m.cursor > 0 {
-			m.cursor--
+		m.cursor = MoveSiblingUp(m.rows, m.cursor)
+		return m, nil
+
+	case config.MatchKey(key, kb.Right):
+		r, ok := m.selectedRow()
+		if !ok {
+			return m, nil
+		}
+		if r.Kind == RowGroup && r.Collapsed {
+			m.collapsed[r.GroupKey] = false
+			m.rebuildRows("")
+		}
+		if childIdx, ok := FirstChildIndex(m.rows, m.cursor); ok {
+			m.cursor = childIdx
+		}
+		return m, nil
+
+	case config.MatchKey(key, kb.Left):
+		r, ok := m.selectedRow()
+		if !ok {
+			return m, nil
+		}
+		if parentIdx, ok := ParentIndex(m.rows, m.cursor); ok {
+			m.cursor = parentIdx
+			return m, nil
+		}
+		if r.Kind == RowGroup && !r.Collapsed {
+			m.collapsed[r.GroupKey] = true
+			m.rebuildRows("")
 		}
 		return m, nil
 
@@ -1087,6 +1131,26 @@ func (m Model) detachRepoCmd(id, worktreeRef, repoName string) tea.Cmd {
 	}
 }
 
+func (m Model) openProjectPaneCmd(id, worktreeRef, repoName string) tea.Cmd {
+	c := m.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		var resp daemon.ActionNodeResponse
+		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/pane", daemon.OpenProjectPaneRequest{
+			WorktreeRef: worktreeRef,
+			RepoName:    repoName,
+		}, &resp); err != nil {
+			return actionDoneMsg{err: err}
+		}
+		toast := resp.Notice
+		if toast == "" {
+			toast = fmt.Sprintf("Opened %s pane", repoName)
+		}
+		return actionDoneMsg{toast: toast, refresh: true, selectID: id, closeOnDone: resp.TabOpened}
+	}
+}
+
 func (m Model) saveConfigCmd(req daemon.UpdateConfigRequest) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
@@ -1361,7 +1425,7 @@ func (m Model) renderDetailPane(paneW, paneH int) string {
 	}
 	if r.Kind == RowGroup {
 		content := styleModalTitle.Render(r.GroupKey) + "\n\n" +
-			styleMuted.Render(fmt.Sprintf("%d worktree(s) in this group.\n\nPress Enter or Space to collapse/expand.", r.GroupCount))
+			styleMuted.Render(fmt.Sprintf("%d worktree(s) in this group.\n\nPress l / → to enter, h / ← to collapse, or Space / Enter to toggle.", r.GroupCount))
 		return stylePane.Width(paneW).Height(paneH).Render(content)
 	}
 

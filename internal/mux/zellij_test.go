@@ -326,3 +326,153 @@ esac
 		t.Fatalf("expected ClosePaneDetached call for terminal_7 in log:\n%s", logStr)
 	}
 }
+
+func TestWriteLauncherScriptMultiProjectUX(t *testing.T) {
+	dir := t.TempDir()
+	shimDir := filepath.Join(dir, "shims")
+	shellDir := filepath.Join(dir, "shell")
+	drv := NewZellijDriver("/bin/true", "delta-mux", filepath.Join(dir, "zellij.kdl"), filepath.Join(dir, "launchers"))
+
+	scriptPath, err := drv.WriteLauncherScript(TabSpec{
+		NodeID:         "wt_multi",
+		TabName:        "agy-delta/Work",
+		WorkDir:        "/Volumes/Code/agy-delta/.delta/worktrees/a/agy-delta",
+		Command:        "",
+		Env:            map[string]string{"DELTA_MUX_DIRS_FILE": filepath.Join(dir, "env", "wt_multi.dirs")},
+		CDPathDirs:     []string{"/Volumes/Code/agy-delta/.delta/worktrees/a", "/Users/test/Library/Application Support/delta/worktrees/b"},
+		ShimDir:        shimDir,
+		ShellInitDir:   shellDir,
+		ProjectNames:   []string{"agy-delta", "delta-mux"},
+		CurrentProject: "agy-delta",
+	})
+	if err != nil {
+		t.Fatalf("WriteLauncherScript failed: %v", err)
+	}
+	raw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(raw)
+	for _, want := range []string{
+		"export CDPATH='.:/Volumes/Code/agy-delta/.delta/worktrees/a:/Users/test/Library/Application Support/delta/worktrees/b'",
+		"export DELTA_MUX_SHIM_DIR='" + shimDir + "'",
+		"set -gx PATH \"$DELTA_MUX_SHIM_DIR\" $PATH",
+		"export ZDOTDIR='",
+		"--rcfile '",
+		"[delta-mux] Projects: agy-delta (here), delta-mux",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("launcher script missing %q:\n%s", want, script)
+		}
+	}
+
+	// Single-project shell tab must not print the multi-project banner.
+	singlePath, err := drv.WriteLauncherScript(TabSpec{
+		NodeID:         "wt_single",
+		WorkDir:        dir,
+		ShimDir:        shimDir,
+		ShellInitDir:   shellDir,
+		ProjectNames:   []string{"agy-delta"},
+		CurrentProject: "agy-delta",
+	})
+	if err != nil {
+		t.Fatalf("single WriteLauncherScript failed: %v", err)
+	}
+	singleRaw, _ := os.ReadFile(singlePath)
+	if strings.Contains(string(singleRaw), "[delta-mux] Projects:") {
+		t.Fatalf("single-project tab should not print multi-project banner:\n%s", string(singleRaw))
+	}
+}
+
+func TestOpenPaneWithFakeBinaryAndStaleTabIDFallback(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "zellij.log")
+	fakeBin := filepath.Join(dir, "zellij")
+	script := `#!/bin/sh
+set -eu
+echo "$*" >> "` + logFile + `"
+if [ "$1" = "list-sessions" ]; then
+  echo "delta-mux"
+  exit 0
+fi
+if [ "$1" = "--session" ]; then
+  shift 2
+fi
+if [ "$1" = "action" ]; then
+  shift
+fi
+case "$1" in
+  go-to-tab-name)
+    exit 0
+    ;;
+  new-pane)
+    for a in "$@"; do
+      if [ "$a" = "stale-99" ]; then
+        echo "tab not found" >&2
+        exit 1
+      fi
+    done
+    echo "terminal_9"
+    exit 0
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	launchDir := filepath.Join(dir, "launchers")
+	drv := NewZellijDriver(fakeBin, "delta-mux", filepath.Join(dir, "zellij.kdl"), launchDir)
+	ctx := context.Background()
+
+	// Pre-write main tab launcher to verify OpenPane does not overwrite it.
+	tabLauncher, err := drv.WriteLauncherScript(TabSpec{NodeID: "wt_1", WorkDir: dir, Command: "agy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	paneDir := filepath.Join(dir, "delta-mux")
+	if err := os.MkdirAll(paneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.OpenPane(ctx, PaneSpec{
+		NodeID:         "wt_1",
+		TabName:        "agy-delta/Work",
+		TabID:          "stale-99",
+		PaneName:       "delta-mux",
+		WorkDir:        paneDir,
+		ShimDir:        filepath.Join(dir, "shims"),
+		ShellInitDir:   filepath.Join(dir, "shell"),
+		CDPathDirs:     []string{dir},
+		ProjectNames:   []string{"agy-delta", "delta-mux"},
+		CurrentProject: "delta-mux",
+	}); err != nil {
+		t.Fatalf("OpenPane failed: %v", err)
+	}
+
+	// Main tab launcher must remain untouched.
+	tabRaw, _ := os.ReadFile(tabLauncher)
+	if !strings.Contains(string(tabRaw), "'agy'") {
+		t.Fatalf("tab launcher was unexpectedly overwritten:\n%s", string(tabRaw))
+	}
+	// Pane launcher must exist and mark delta-mux (here).
+	paneRaw, err := os.ReadFile(filepath.Join(launchDir, "wt_1-pane-delta-mux.sh"))
+	if err != nil {
+		t.Fatalf("expected pane launcher file: %v", err)
+	}
+	if !strings.Contains(string(paneRaw), "delta-mux (here)") {
+		t.Fatalf("expected delta-mux (here) in pane launcher:\n%s", string(paneRaw))
+	}
+
+	logRaw, _ := os.ReadFile(logFile)
+	logStr := string(logRaw)
+	if !strings.Contains(logStr, "go-to-tab-name agy-delta/Work") {
+		t.Fatalf("expected go-to-tab-name before new-pane:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "new-pane --close-on-exit --name delta-mux --cwd "+paneDir+" --tab-id stale-99") {
+		t.Fatalf("expected first attempt with --tab-id:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "new-pane --close-on-exit --name delta-mux --cwd "+paneDir+" -- ") {
+		t.Fatalf("expected fallback retry without --tab-id:\n%s", logStr)
+	}
+}

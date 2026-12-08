@@ -78,6 +78,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		_ = ln.Close()
 		return fmt.Errorf("write pid file: %w", err)
 	}
+	_ = mux.EnsureShims(store.ShimDir(dataDir))
 
 	s.httpServer = &http.Server{
 		Handler: s.routes(),
@@ -174,8 +175,13 @@ func (s *Server) remountActiveNodes(ctx context.Context) {
 			s.mu.RLock()
 			cfg := s.Config
 			s.mu.RUnlock()
-			if cur, ok := s.Store.Get(node.ID); ok && applyMountedInfo(&cur, mt, cfg) {
-				_, _ = s.Store.Upsert(cur)
+			if cur, ok := s.Store.Get(node.ID); ok {
+				if applyMountedInfo(&cur, mt, cfg) {
+					if saved, uErr := s.Store.Upsert(cur); uErr == nil {
+						cur = saved
+					}
+				}
+				_ = s.syncNodeDirsFile(cur)
 			}
 		}(n)
 	}
@@ -629,6 +635,23 @@ func (s *Server) handleWorktreeAction(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, resp)
 
+	case "pane":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		var req OpenProjectPaneRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+			return
+		}
+		resp, err := s.openProjectPane(r.Context(), id, req)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
 	default:
 		writeErr(w, http.StatusNotFound, fmt.Sprintf("unknown action %q", action))
 	}
@@ -957,11 +980,12 @@ func (s *Server) attachRepo(ctx context.Context, ref string, req AttachRepoReque
 		applyMountedInfo(&node, mt, cfg)
 		node, _ = s.Store.Upsert(node)
 	}
+	_ = s.syncNodeDirsFile(node)
 
 	tabOpen := s.isTabOpen(ctx, node.TabName)
 	notice := fmt.Sprintf("Attached %s", repoName)
 	if tabOpen {
-		notice = fmt.Sprintf("Attached %s — restart tab (or unmount + Enter) so the agent loads the new --add-dir", repoName)
+		notice = fmt.Sprintf("Attached %s — press Enter in Projects to open a pane, or run agy/claude to pick it up automatically", repoName)
 	}
 	return ActionNodeResponse{
 		Node:   s.buildNodeView(node, tabOpen),
@@ -1047,15 +1071,130 @@ func (s *Server) detachRepo(ctx context.Context, ref string, req DetachRepoReque
 		applyMountedInfo(&node, mt, cfg)
 		node, _ = s.Store.Upsert(node)
 	}
+	_ = s.syncNodeDirsFile(node)
 
 	tabOpen := s.isTabOpen(ctx, node.TabName)
 	notice := fmt.Sprintf("Detached %s", target.RepoName)
 	if tabOpen {
-		notice = fmt.Sprintf("Detached %s — restart tab (or unmount + Enter) to drop it from the running agent", target.RepoName)
+		notice = fmt.Sprintf("Detached %s — new agy/claude runs will drop it automatically", target.RepoName)
 	}
 	return ActionNodeResponse{
 		Node:   s.buildNodeView(node, tabOpen),
 		Notice: notice,
+	}, nil
+}
+
+func (s *Server) openProjectPane(ctx context.Context, ref string, req OpenProjectPaneRequest) (ActionNodeResponse, error) {
+	node, ok := s.Store.Get(ref)
+	if !ok {
+		return ActionNodeResponse{}, fmt.Errorf("worktree %q not found", ref)
+	}
+	if node.Archived {
+		return ActionNodeResponse{}, fmt.Errorf("worktree %q is archived; unarchive it first", node.Name)
+	}
+	if s.Mux == nil {
+		return ActionNodeResponse{}, fmt.Errorf("no terminal multiplexer configured")
+	}
+
+	mt, err := s.ensureMounted(ctx, node)
+	if err != nil {
+		return ActionNodeResponse{}, err
+	}
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+	if applyMountedInfo(&node, mt, cfg) {
+		if saved, uErr := s.Store.Upsert(node); uErr == nil {
+			node = saved
+		}
+	}
+	dirsFile := s.syncNodeDirsFile(node)
+
+	attached := node.EffectiveWorktrees()
+	wantRef := strings.TrimSpace(req.WorktreeRef)
+	wantBase := delta.WorktreeBaseID(wantRef)
+	wantName := strings.TrimSpace(req.RepoName)
+	if wantRef == "" && wantName == "" {
+		return ActionNodeResponse{}, fmt.Errorf("worktree_ref or repo_name is required")
+	}
+
+	matchIdx := -1
+	for i, wt := range attached {
+		if wantRef != "" && (wt.WorktreeRef == wantRef || (wantBase != "" && delta.WorktreeBaseID(wt.WorktreeRef) == wantBase)) {
+			matchIdx = i
+			break
+		}
+		if wantName != "" && strings.EqualFold(wt.RepoName, wantName) {
+			matchIdx = i
+			break
+		}
+	}
+	if matchIdx < 0 {
+		targetLabel := wantName
+		if targetLabel == "" {
+			targetLabel = wantRef
+		}
+		return ActionNodeResponse{}, fmt.Errorf("repository %q is not attached to %q", targetLabel, node.Name)
+	}
+	target := attached[matchIdx]
+	if strings.TrimSpace(target.MountDir) == "" {
+		return ActionNodeResponse{}, fmt.Errorf("repository %q is not currently mounted", target.RepoName)
+	}
+
+	tabOpen := s.isTabOpen(ctx, node.TabName)
+	if !tabOpen {
+		opened, updated, note := s.openNodeTab(ctx, node, false)
+		node = updated
+		if !opened {
+			return ActionNodeResponse{
+				Node:      s.buildNodeView(node, false),
+				TabOpened: false,
+				Notice:    note,
+			}, nil
+		}
+		if matchIdx == 0 {
+			return ActionNodeResponse{
+				Node:      s.buildNodeView(node, true),
+				TabOpened: true,
+				Notice:    fmt.Sprintf("Opened %s tab", target.RepoName),
+			}, nil
+		}
+	}
+
+	allDirs := node.AllMountDirs()
+	repoNames := node.RepoNames()
+	env, _ := s.buildNodeEnv(node, cfg, dirsFile)
+	dataDir := s.Store.DataDir()
+
+	err = s.Mux.OpenPane(ctx, mux.PaneSpec{
+		NodeID:         node.ID,
+		TabName:        node.TabName,
+		TabID:          node.TabID,
+		PaneName:       target.RepoName,
+		WorkDir:        target.MountDir,
+		Command:        "",
+		Env:            env,
+		CDPathDirs:     mux.CDPathParents(allDirs),
+		ShimDir:        store.ShimDir(dataDir),
+		ShellInitDir:   store.ShellInitDir(dataDir),
+		ProjectNames:   repoNames,
+		CurrentProject: target.RepoName,
+	})
+	if err != nil {
+		if errors.Is(err, mux.ErrNoActiveSession) {
+			return ActionNodeResponse{
+				Node:      s.buildNodeView(node, false),
+				TabOpened: false,
+				Notice:    "No active Zellij session — run `delta-mux` to attach and open tabs.",
+			}, nil
+		}
+		return ActionNodeResponse{}, fmt.Errorf("open pane for %s: %w", target.RepoName, err)
+	}
+
+	return ActionNodeResponse{
+		Node:      s.buildNodeView(node, true),
+		TabOpened: true,
+		Notice:    fmt.Sprintf("Opened %s pane", target.RepoName),
 	}, nil
 }
 
@@ -1318,6 +1457,7 @@ func (s *Server) archiveWorktree(ctx context.Context, ref string) (ActionNodeRes
 		_ = s.Mux.CloseTab(ctx, mux.TabHandle{Name: node.TabName, ID: node.TabID})
 	}
 	s.stopMount(node.ID)
+	_ = os.Remove(store.NodeDirsFile(s.Store.DataDir(), node.ID))
 
 	var notice string
 	if node.ThreadID != "" {
@@ -1515,25 +1655,34 @@ func (s *Server) stopMount(nodeID string) {
 	}
 }
 
-func (s *Server) openNodeTab(ctx context.Context, node store.WorktreeNode, isFork bool) (bool, store.WorktreeNode, string) {
-	if s.Mux == nil {
-		return false, node, ""
+func (s *Server) syncNodeDirsFile(node store.WorktreeNode) string {
+	dataDir := s.Store.DataDir()
+	path := store.NodeDirsFile(dataDir, node.ID)
+	if err := os.MkdirAll(store.NodeEnvDir(dataDir), 0o755); err != nil {
+		return path
 	}
-	s.mu.RLock()
-	cfg := s.Config
-	s.mu.RUnlock()
+	dirs := node.AllMountDirs()
+	var content string
+	if len(dirs) > 0 {
+		content = strings.Join(dirs, "\n") + "\n"
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o644); err == nil {
+		if err := os.Rename(tmp, path); err == nil {
+			return path
+		}
+		_ = os.Remove(tmp)
+	}
+	_ = os.WriteFile(path, []byte(content), 0o644)
+	return path
+}
 
+func (s *Server) buildNodeEnv(node store.WorktreeNode, cfg config.Config, dirsFile string) (map[string]string, string) {
 	_, preset := cfg.ResolvePreset(node.RepoPath, node.Preset)
-	cmdStr := preset.Command
-	if isFork && strings.TrimSpace(preset.ForkCommand) != "" && node.HandoffFile != "" {
-		cmdStr = preset.ForkCommand
-	}
-
 	allDirs := node.AllMountDirs()
 	extraDirs := node.ExtraMountDirs()
 	repoNames := node.RepoNames()
 	addDirArgs := buildAddDirArgs(extraDirs)
-	cmdStr = InjectExtraDirArgs(cmdStr, extraDirs)
 
 	env := map[string]string{
 		"WT_DIR":                  node.MountDir,
@@ -1548,6 +1697,7 @@ func (s *Server) openNodeTab(ctx context.Context, node store.WorktreeNode, isFor
 		"WT_TAG":                  node.Tag,
 		"DELTA_MUX_NODE_ID":       node.ID,
 		"DELTA_MUX_MANAGED_MOUNT": "1",
+		"DELTA_MUX_DIRS_FILE":     dirsFile,
 	}
 	if node.ParentID != "" {
 		if parent, ok := s.Store.Get(node.ParentID); ok {
@@ -1577,19 +1727,48 @@ func (s *Server) openNodeTab(ctx context.Context, node store.WorktreeNode, isFor
 			}
 		}
 	}
-	setupCmd := strings.Join(setupParts, "\n")
 	for k, v := range preset.Env {
 		env[k] = v
 	}
+	return env, strings.Join(setupParts, "\n")
+}
+
+func (s *Server) openNodeTab(ctx context.Context, node store.WorktreeNode, isFork bool) (bool, store.WorktreeNode, string) {
+	if s.Mux == nil {
+		return false, node, ""
+	}
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+
+	_, preset := cfg.ResolvePreset(node.RepoPath, node.Preset)
+	cmdStr := preset.Command
+	if isFork && strings.TrimSpace(preset.ForkCommand) != "" && node.HandoffFile != "" {
+		cmdStr = preset.ForkCommand
+	}
+
+	allDirs := node.AllMountDirs()
+	extraDirs := node.ExtraMountDirs()
+	repoNames := node.RepoNames()
+	cmdStr = InjectExtraDirArgs(cmdStr, extraDirs)
+
+	dirsFile := s.syncNodeDirsFile(node)
+	env, setupCmd := s.buildNodeEnv(node, cfg, dirsFile)
+	dataDir := s.Store.DataDir()
 
 	handle, err := s.Mux.EnsureTab(ctx, mux.TabSpec{
-		NodeID:       node.ID,
-		TabName:      node.TabName,
-		TabID:        node.TabID,
-		WorkDir:      node.MountDir,
-		Command:      cmdStr,
-		SetupCommand: setupCmd,
-		Env:          env,
+		NodeID:         node.ID,
+		TabName:        node.TabName,
+		TabID:          node.TabID,
+		WorkDir:        node.MountDir,
+		Command:        cmdStr,
+		SetupCommand:   setupCmd,
+		Env:            env,
+		CDPathDirs:     mux.CDPathParents(allDirs),
+		ShimDir:        store.ShimDir(dataDir),
+		ShellInitDir:   store.ShellInitDir(dataDir),
+		ProjectNames:   repoNames,
+		CurrentProject: node.RepoName,
 	})
 	if err != nil {
 		if errors.Is(err, mux.ErrNoActiveSession) {

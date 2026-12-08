@@ -507,11 +507,158 @@ func TestMultiProjectUIAndModals(t *testing.T) {
 		t.Fatalf("expected Manage Projects modal with unattached FastGPT candidate:\n%s", vProj)
 	}
 
-	// Switching to Attached section (Tab) and pressing 'd' returns detach action for primary/selected entry.
-	m.projectsModal.update(tea.KeyMsg{Type: tea.KeyTab})
+	// Multi-repo node opens 'P' focused on Attached Projects (focus=0) so Enter opens a pane immediately.
+	if m.projectsModal.focus != 0 {
+		t.Fatalf("expected multi-repo projects modal to default to focus=0, got %d", m.projectsModal.focus)
+	}
 	m.projectsModal.update(tea.KeyMsg{Type: tea.KeyDown})
+	openAct, _ := m.projectsModal.update(tea.KeyMsg{Type: tea.KeyEnter})
+	if openAct.kind != projectsActionOpenPane || openAct.repoName != "delta-mux" {
+		t.Fatalf("expected open-pane action for delta-mux on Enter, got %+v", openAct)
+	}
 	act, _ := m.projectsModal.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 	if act.kind != projectsActionDetach || act.repoName != "delta-mux" {
 		t.Fatalf("expected detach action for delta-mux, got %+v", act)
+	}
+	// Tab switches to Attach Repository input (focus=1) where Enter attaches FastGPT.
+	m.projectsModal.update(tea.KeyMsg{Type: tea.KeyTab})
+	attachAct, _ := m.projectsModal.update(tea.KeyMsg{Type: tea.KeyEnter})
+	if attachAct.kind != projectsActionAttach || attachAct.repoPath != "/Volumes/Code/FastGPT" {
+		t.Fatalf("expected attach action for FastGPT, got %+v", attachAct)
+	}
+
+	// Single-repo node opens 'P' focused on Attach Repository (focus=1).
+	singleNode := daemon.NodeView{
+		Node: store.WorktreeNode{
+			ID:       "wt_single",
+			Name:     "Solo",
+			RepoName: "agy-delta",
+			RepoPath: "/Volumes/Code/agy-delta",
+		},
+	}
+	pmSingle := initProjectsModal(singleNode, repos)
+	if pmSingle.focus != 1 {
+		t.Fatalf("expected single-repo projects modal to default to focus=1, got %d", pmSingle.focus)
+	}
+}
+
+func TestHierarchicalTreeNavigation(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	// Two groups:
+	//   Feat:
+	//     root1 ("Plan team keys")
+	//       child1 ("Team keys child 1")
+	//         grand1 ("Standards violation")
+	//       child2 ("Team keys child 2")
+	//     root2 ("OAuth Auth")
+	//   Perf:
+	//     perf1 ("Memory Load")
+	nodes := []daemon.NodeView{
+		{Node: store.WorktreeNode{ID: "root1", Name: "Plan team keys", RepoName: "FastGPT", Tag: "Feat", CreatedAt: t0.Add(4 * time.Minute)}},
+		{Node: store.WorktreeNode{ID: "child1", ParentID: "root1", Name: "Team keys child 1", RepoName: "FastGPT", Tag: "Feat", CreatedAt: t0.Add(3 * time.Minute)}},
+		{Node: store.WorktreeNode{ID: "grand1", ParentID: "child1", Name: "Standards violation", RepoName: "FastGPT", Tag: "Feat", CreatedAt: t0.Add(2 * time.Minute)}},
+		{Node: store.WorktreeNode{ID: "child2", ParentID: "root1", Name: "Team keys child 2", RepoName: "FastGPT", Tag: "Feat", CreatedAt: t0.Add(1 * time.Minute)}},
+		{Node: store.WorktreeNode{ID: "root2", Name: "OAuth Auth", RepoName: "FastGPT", Tag: "Feat", CreatedAt: t0}},
+		{Node: store.WorktreeNode{ID: "perf1", Name: "Memory Load", RepoName: "FastGPT", Tag: "Perf", CreatedAt: t0}},
+	}
+
+	m := New(Options{})
+	updated, _ := m.Update(stateLoadedMsg{state: daemon.StateSnapshot{Nodes: nodes}})
+	m = updated.(Model)
+
+	sendKey := func(msg tea.KeyMsg) {
+		u, _ := m.Update(msg)
+		m = u.(Model)
+	}
+	curDesc := func() string {
+		r, ok := m.selectedRow()
+		if !ok {
+			return "<none>"
+		}
+		if r.Kind == RowGroup {
+			return "group:" + r.GroupKey
+		}
+		return "node:" + r.View.Node.ID
+	}
+
+	// Initial load lands on first root worktree (root1).
+	if got := curDesc(); got != "node:root1" {
+		t.Fatalf("initial selection = %s, want node:root1", got)
+	}
+
+	// 'j' / Down moves to sibling root2, skipping child1, grand1, child2!
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if got := curDesc(); got != "node:root2" {
+		t.Fatalf("after j from root1 = %s, want node:root2", got)
+	}
+	// Another Down stays on root2 (boundary of Feat group's root level).
+	sendKey(tea.KeyMsg{Type: tea.KeyDown})
+	if got := curDesc(); got != "node:root2" {
+		t.Fatalf("after Down at last sibling = %s, want node:root2", got)
+	}
+	// 'k' / Up returns to root1.
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	if got := curDesc(); got != "node:root1" {
+		t.Fatalf("after k from root2 = %s, want node:root1", got)
+	}
+
+	// 'l' drills into root1's first child (child1).
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if got := curDesc(); got != "node:child1" {
+		t.Fatalf("after l from root1 = %s, want node:child1", got)
+	}
+	// 'j' at depth 1 skips grand1 and lands on sibling child2!
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if got := curDesc(); got != "node:child2" {
+		t.Fatalf("after j from child1 = %s, want node:child2", got)
+	}
+	// Right arrow on leaf child2 is a no-op.
+	sendKey(tea.KeyMsg{Type: tea.KeyRight})
+	if got := curDesc(); got != "node:child2" {
+		t.Fatalf("after Right on leaf child2 = %s, want node:child2", got)
+	}
+	// Up returns to child1, then Right arrow drills into grand1 (depth 2).
+	sendKey(tea.KeyMsg{Type: tea.KeyUp})
+	sendKey(tea.KeyMsg{Type: tea.KeyRight})
+	if got := curDesc(); got != "node:grand1" {
+		t.Fatalf("after Right from child1 = %s, want node:grand1", got)
+	}
+
+	// 'h' climbs grand1 -> child1 -> root1 -> group:Feat.
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if got := curDesc(); got != "node:child1" {
+		t.Fatalf("after h from grand1 = %s, want node:child1", got)
+	}
+	sendKey(tea.KeyMsg{Type: tea.KeyLeft})
+	if got := curDesc(); got != "node:root1" {
+		t.Fatalf("after Left from child1 = %s, want node:root1", got)
+	}
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if got := curDesc(); got != "group:Feat" {
+		t.Fatalf("after h from root1 = %s, want group:Feat", got)
+	}
+
+	// At group level, 'j' jumps directly from group:Feat to group:Perf!
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if got := curDesc(); got != "group:Perf" {
+		t.Fatalf("after j from group:Feat = %s, want group:Perf", got)
+	}
+	// 'k' returns to group:Feat; 'h' collapses group:Feat while keeping cursor on group:Feat.
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if got := curDesc(); got != "group:Feat" {
+		t.Fatalf("after h to collapse group:Feat = %s, want group:Feat", got)
+	}
+	if !m.collapsed["Feat"] {
+		t.Fatal("expected Feat group to be collapsed after h on expanded group")
+	}
+
+	// 'l' on collapsed group:Feat expands it and enters its first child (root1).
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if m.collapsed["Feat"] {
+		t.Fatal("expected Feat group to expand on l")
+	}
+	if got := curDesc(); got != "node:root1" {
+		t.Fatalf("after l on collapsed group:Feat = %s, want node:root1", got)
 	}
 }

@@ -11,6 +11,7 @@ Inspired by Delta's threads sidebar, with one strict rule: **every sidebar item 
 - **Zero Keybind Conflicts in Agents**: Launches Zellij with a dedicated `default_mode "locked"` config (`~/.config/delta-mux/zellij.kdl`) so `Ctrl+p/o/b/t/g` pass straight through to `agy`, `claude`, and `vim`.
 - **Configurable Agent Presets & Auto Fork Handoff**: Define presets (`agy`, `claude`, `shell`, custom scripts) and per-repo overrides in `~/.config/delta-mux/config.toml`. Forking automatically generates a `handoff.md` (parent thread summary + `git diff --stat` + subtask prompt) exposed via `$WT_HANDOFF_FILE`.
 - **Diff Preview & Merge with Conflict Handoff**: Preview merges with `delta worktree diff --merge` inside a scrollable colored diff viewer (`d`), merge into parent (`m`), and on conflicts automatically copy a ready-to-paste conflict prompt to your clipboard (`pbcopy`) and jump straight to the parent tab.
+- **Multi-Project Worktrees with Zero Memorization**: Attach multiple repositories to one thread (in `n` or `P`). Inside any tab, jump between mounted repos with plain `cd <repo>` (tab-local `CDPATH`), run `agy` / `claude` directly to auto-inject `--add-dir` for all other attached repos (live-updated on attach/detach), or press `P` → `Enter` in the TUI to open a tiled Zellij pane directly in that project.
 - **Safe Archive & Unmount (No Delete)**: Archiving (`a`) closes the Zellij tab, gracefully unmounts (`SIGTERM` so pending edits upload), and archives the Delta thread while preserving full history.
 
 ## Requirements
@@ -47,6 +48,8 @@ Inside the Zellij session (running in Ghostty / any terminal):
 
 | Key | Action |
 | --- | --- |
+| `j` / `k` / `↑` / `↓` | Move up / down within the current hierarchy level (groups, root worktrees, or child worktrees) |
+| `h` / `l` / `←` / `→` | Go up to parent level (or collapse group) / expand & enter child level |
 | `Enter` | Focus/open the selected worktree's Zellij tab (or toggle group) |
 | `x` / `u` | Unmount selected worktree & close tab without archiving (or unarchive when archived) |
 | `n` | Create a new root worktree |
@@ -55,6 +58,7 @@ Inside the Zellij session (running in Ghostty / any terminal):
 | `m` | Merge forked child into parent (copies conflict prompt on conflicts) |
 | `a` | Archive & unmount (preserves Delta history) |
 | `p` | Switch startup preset for the selected worktree |
+| `P` | Manage / switch attached projects (`Enter` opens a project pane, `d` detaches, `Tab` attaches) |
 | `s` / `,` | Open Settings modal (edit default preset, startup shell commands, theme) |
 | `?` | Show full keyboard shortcuts reference (TUI + Zellij global) |
 | `o` | Open worktree thread in Delta Desktop |
@@ -117,7 +121,12 @@ Every spawned worktree tab receives these environment variables (while `DELTA_CU
 
 | Variable | Description |
 | --- | --- |
-| `WT_DIR` | Mounted local checkout directory for this worktree |
+| `WT_DIR` | Primary mounted local checkout directory for this worktree |
+| `WT_DIRS` | Colon-separated list of all mounted checkout directories attached to this worktree |
+| `WT_EXTRA_DIRS` | Colon-separated list of non-primary mounted checkout directories |
+| `WT_REPOS` | Comma-separated list of attached repository names |
+| `WT_ADD_DIR_ARGS` | Ready-to-use `--add-dir '...'` arguments for extra attached repositories |
+| `DELTA_MUX_DIRS_FILE` | Live newline-delimited list of mounted checkout directories read by the tab-local `agy` / `claude` shims |
 | `WT_THREAD_ID` | Delta thread ID associated with this worktree |
 | `WT_WORKTREE_REF` | Delta worktree reference (`<worktree>#t=<timeline>`) |
 | `WT_REPO` | Repository display name |

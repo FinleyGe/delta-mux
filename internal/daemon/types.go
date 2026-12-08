@@ -8,7 +8,7 @@ import (
 
 // DaemonAPIVersion is bumped whenever daemon IPC routes or schemas change incompatibly.
 // Clients automatically replace stale daemons running an older API version.
-const DaemonAPIVersion = 8
+const DaemonAPIVersion = 9
 
 // HealthResponse is returned by GET /health.
 type HealthResponse struct {
@@ -90,6 +90,12 @@ type AttachRepoRequest struct {
 
 // DetachRepoRequest configures POST /api/worktrees/{id}/detach.
 type DetachRepoRequest struct {
+	WorktreeRef string `json:"worktree_ref,omitempty"`
+	RepoName    string `json:"repo_name,omitempty"`
+}
+
+// OpenProjectPaneRequest configures POST /api/worktrees/{id}/pane.
+type OpenProjectPaneRequest struct {
 	WorktreeRef string `json:"worktree_ref,omitempty"`
 	RepoName    string `json:"repo_name,omitempty"`
 }

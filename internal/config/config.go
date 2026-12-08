@@ -52,6 +52,8 @@ type KeybindingsConfig struct {
 	Help         []string `toml:"help" json:"help"`
 	Up           []string `toml:"up" json:"up"`
 	Down         []string `toml:"down" json:"down"`
+	Left         []string `toml:"left" json:"left"`
+	Right        []string `toml:"right" json:"right"`
 	ToggleGroup  []string `toml:"toggle_group" json:"toggle_group"`
 	Quit         []string `toml:"quit" json:"quit"`
 }
@@ -88,7 +90,9 @@ func DefaultKeybindings() KeybindingsConfig {
 		Help:         []string{"?"},
 		Up:           []string{"k", "up"},
 		Down:         []string{"j", "down"},
-		ToggleGroup:  []string{"space", "left", "right"},
+		Left:         []string{"h", "left"},
+		Right:        []string{"l", "right"},
+		ToggleGroup:  []string{"space"},
 		Quit:         []string{"q", "esc"},
 	}
 }
@@ -144,6 +148,8 @@ func (k KeybindingsConfig) WithDefaults() KeybindingsConfig {
 		Help:         mergeKeySlice(d.Help, k.Help),
 		Up:           mergeKeySlice(d.Up, k.Up),
 		Down:         mergeKeySlice(d.Down, k.Down),
+		Left:         mergeKeySlice(d.Left, k.Left),
+		Right:        mergeKeySlice(d.Right, k.Right),
 		ToggleGroup:  mergeKeySlice(d.ToggleGroup, k.ToggleGroup),
 		Quit:         mergeKeySlice(d.Quit, k.Quit),
 	}
@@ -510,7 +516,9 @@ settings = ["s", ","]
 help = ["?"]
 up = ["k", "up"]
 down = ["j", "down"]
-toggle_group = ["space", "left", "right"]
+left = ["h", "left"]
+right = ["l", "right"]
+toggle_group = ["space"]
 quit = ["q", "esc"]
 
 # Customize global Zellij shortcuts (run 'delta-mux config sync-zellij' to apply to zellij.kdl):
