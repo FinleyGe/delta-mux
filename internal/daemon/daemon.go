@@ -1,0 +1,1686 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/FinleyGe/delta-mux/internal/config"
+	"github.com/FinleyGe/delta-mux/internal/delta"
+	"github.com/FinleyGe/delta-mux/internal/handoff"
+	"github.com/FinleyGe/delta-mux/internal/mux"
+	"github.com/FinleyGe/delta-mux/internal/store"
+)
+
+// Server supervises Delta worktree mounts and serves the local Unix socket IPC API.
+type Server struct {
+	Version string
+	Store   *store.Store
+	Config  config.Config
+	Delta   *delta.Client
+	Mux     mux.MuxDriver
+
+	mu            sync.RWMutex
+	mounts        map[string]*delta.MountProcess
+	mountErrs     map[string]string
+	repoCache     []RepoSuggestion
+	repoCacheTime time.Time
+
+	syncMu       sync.Mutex
+	lastSyncTime time.Time
+
+	httpServer *http.Server
+	listener   net.Listener
+	shutdownCh chan struct{}
+}
+
+// NewServer constructs a daemon Server.
+func NewServer(version string, st *store.Store, cfg config.Config, deltaClient *delta.Client, drv mux.MuxDriver) *Server {
+	return &Server{
+		Version:    version,
+		Store:      st,
+		Config:     cfg,
+		Delta:      deltaClient,
+		Mux:        drv,
+		mounts:     make(map[string]*delta.MountProcess),
+		mountErrs:  make(map[string]string),
+		shutdownCh: make(chan struct{}),
+	}
+}
+
+// Serve binds the Unix socket, starts background remounting of active nodes, and blocks until ctx is cancelled or shutdown is requested.
+func (s *Server) Serve(ctx context.Context) error {
+	dataDir := s.Store.DataDir()
+	sockPath := store.SocketPath(dataDir)
+	_ = os.Remove(sockPath)
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return fmt.Errorf("listen unix %s: %w", sockPath, err)
+	}
+	_ = os.Chmod(sockPath, 0o600)
+	s.listener = ln
+
+	myPID := os.Getpid()
+	if err := writePIDFile(store.PIDPath(dataDir), myPID); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("write pid file: %w", err)
+	}
+
+	s.httpServer = &http.Server{
+		Handler: s.routes(),
+	}
+
+	log.Printf("delta-mux daemon started pid=%d api=v%d data=%s", myPID, DaemonAPIVersion, dataDir)
+	go s.remountActiveNodes(ctx)
+	go func() {
+		sCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if _, err := s.syncFromDelta(sCtx, true); err != nil {
+			log.Printf("initial delta sync: %v", err)
+		}
+	}()
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := s.httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case <-ctx.Done():
+	case <-s.shutdownCh:
+	case err := <-errCh:
+		s.cleanup(myPID)
+		return err
+	}
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = s.httpServer.Shutdown(shutCtx)
+	s.stopAllMounts()
+	s.cleanup(myPID)
+	return <-errCh
+}
+
+func (s *Server) cleanup(myPID int) {
+	dataDir := s.Store.DataDir()
+	if ReadPIDFile(store.PIDPath(dataDir)) == myPID {
+		_ = os.Remove(store.PIDPath(dataDir))
+		_ = os.Remove(store.SocketPath(dataDir))
+	}
+}
+
+func (s *Server) stopAllMounts() {
+	s.mu.Lock()
+	procs := make([]*delta.MountProcess, 0, len(s.mounts))
+	for id, mp := range s.mounts {
+		procs = append(procs, mp)
+		delete(s.mounts, id)
+	}
+	s.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, mp := range procs {
+		wg.Add(1)
+		go func(m *delta.MountProcess) {
+			defer wg.Done()
+			_ = m.Stop(8 * time.Second)
+		}(mp)
+	}
+	wg.Wait()
+}
+
+func (s *Server) remountActiveNodes(ctx context.Context) {
+	nodes := s.Store.List(false)
+	sem := make(chan struct{}, 4)
+	for _, n := range nodes {
+		if n.ThreadID == "" {
+			continue
+		}
+		// Only auto-remount nodes marked AutoMount (or legacy nodes created before Source was tracked).
+		if !n.AutoMount && n.Source != "" {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case sem <- struct{}{}:
+		}
+		go func(node store.WorktreeNode) {
+			defer func() { <-sem }()
+			mCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			if _, err := s.ensureMounted(mCtx, node); err != nil {
+				log.Printf("remount %s (%s): %v", node.ID, node.Name, err)
+			}
+		}(n)
+	}
+}
+
+func (s *Server) routes() http.Handler {
+	muxer := http.NewServeMux()
+	muxer.HandleFunc("/health", s.handleHealth)
+	muxer.HandleFunc("/api/state", s.handleState)
+	muxer.HandleFunc("/api/config", s.handleConfig)
+	muxer.HandleFunc("/api/sync", s.handleSync)
+	muxer.HandleFunc("/api/worktrees", s.handleWorktrees)
+	muxer.HandleFunc("/api/worktrees/", s.handleWorktreeAction)
+	muxer.HandleFunc("/api/adopt", s.handleAdopt)
+	muxer.HandleFunc("/api/shutdown", s.handleShutdown)
+	return muxer
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	mountCount := len(s.mounts)
+	s.mu.RUnlock()
+	writeJSON(w, http.StatusOK, HealthResponse{
+		OK:         true,
+		PID:        os.Getpid(),
+		APIVersion: DaemonAPIVersion,
+		Version:    s.Version,
+		Mounts:     mountCount,
+	})
+}
+
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-s.shutdownCh:
+		default:
+			close(s.shutdownCh)
+		}
+	}()
+}
+
+func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	if freshCfg, err := config.Load(); err == nil {
+		s.mu.Lock()
+		s.Config = freshCfg
+		s.mu.Unlock()
+	}
+
+	ctx := r.Context()
+	syncCtx, syncCancel := context.WithTimeout(ctx, 10*time.Second)
+	if _, err := s.syncFromDelta(syncCtx, false); err != nil {
+		log.Printf("delta sync during /api/state: %v", err)
+	}
+	syncCancel()
+
+	openTabs := map[string]bool{}
+	if s.Mux != nil {
+		tabCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if tabs, err := s.Mux.ListTabs(tabCtx); err == nil {
+			for _, t := range tabs {
+				openTabs[t] = true
+			}
+		}
+		cancel()
+	}
+
+	nodes := s.Store.List(true)
+	views := make([]NodeView, len(nodes))
+	var wg sync.WaitGroup
+	for i, n := range nodes {
+		views[i] = s.buildNodeView(n, openTabs[n.TabName])
+		if views[i].Mounted && n.MountDir != "" && !n.Archived {
+			wg.Add(1)
+			go func(idx int, dir string) {
+				defer wg.Done()
+				views[idx].Git = inspectGitSummary(ctx, dir)
+			}(i, n.MountDir)
+		}
+	}
+	wg.Wait()
+
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+
+	muxName := cfg.Mux
+	if s.Mux != nil {
+		muxName = s.Mux.Name()
+	}
+
+	writeJSON(w, http.StatusOK, StateSnapshot{
+		PID:               os.Getpid(),
+		DataDir:           s.Store.DataDir(),
+		ConfigPath:        config.ConfigPath(),
+		MuxName:           muxName,
+		ZellijSession:     cfg.ZellijSession,
+		DefaultPreset:     cfg.DefaultPreset,
+		Theme:             cfg.Theme,
+		Presets:           cfg.Presets,
+		PresetOrder:       cfg.PresetNames(),
+		Keybindings:       cfg.Keybindings.WithDefaults(),
+		ZellijKeybindings: cfg.ZellijKeybindings.WithDefaults(),
+		Repos:             s.discoverRepos(ctx, cfg),
+		Nodes:             views,
+	})
+}
+
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cfg, err := config.Load()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.mu.Lock()
+		s.Config = cfg
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, ConfigResponse{
+			ConfigPath: config.ConfigPath(),
+			Config:     cfg,
+		})
+
+	case http.MethodPost:
+		var req UpdateConfigRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+			return
+		}
+		cfg, err := config.Load()
+		if err != nil {
+			s.mu.RLock()
+			cfg = s.Config
+			s.mu.RUnlock()
+		}
+		if cfg.Presets == nil {
+			cfg.Presets = config.DefaultConfig().Presets
+		}
+		oldDefault := cfg.DefaultPreset
+
+		for rawName, p := range req.Presets {
+			name := strings.TrimSpace(rawName)
+			if name == "" {
+				continue
+			}
+			p.Description = strings.TrimSpace(p.Description)
+			p.Command = strings.TrimSpace(p.Command)
+			p.ForkCommand = strings.TrimSpace(p.ForkCommand)
+			cfg.Presets[name] = p
+		}
+		if dp := strings.TrimSpace(req.DefaultPreset); dp != "" {
+			if _, ok := cfg.Presets[dp]; !ok {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("unknown preset %q", dp))
+				return
+			}
+			cfg.DefaultPreset = dp
+		}
+		theme := strings.ToLower(strings.TrimSpace(req.Theme))
+		switch theme {
+		case "", "auto", "light", "dark":
+			cfg.Theme = theme
+		default:
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid theme %q (must be auto, light, or dark)", req.Theme))
+			return
+		}
+
+		if err := config.Save(cfg); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.mu.Lock()
+		s.Config = cfg
+		s.mu.Unlock()
+
+		// Update untouched lazy-synced worktrees that still used the previous default preset.
+		if oldDefault != "" && cfg.DefaultPreset != "" && cfg.DefaultPreset != oldDefault {
+			for _, n := range s.Store.List(false) {
+				if n.Source == "synced" && !n.AutoMount && n.Preset == oldDefault {
+					n.Preset = cfg.DefaultPreset
+					_, _ = s.Store.Upsert(n)
+				}
+			}
+		}
+
+		writeJSON(w, http.StatusOK, ConfigResponse{
+			ConfigPath: config.ConfigPath(),
+			Config:     cfg,
+		})
+
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "GET or POST required")
+	}
+}
+
+func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	synced, err := s.syncFromDelta(r.Context(), true)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, SyncResponse{
+		Synced: synced,
+		Total:  len(s.Store.List(false)),
+	})
+}
+
+func (s *Server) handleWorktrees(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req CreateWorktreeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+		return
+	}
+	resp, err := s.createRootWorktree(r.Context(), req)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleWorktreeAction(w http.ResponseWriter, r *http.Request) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/api/worktrees/")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		writeErr(w, http.StatusNotFound, "unknown worktree action route")
+		return
+	}
+	id, action := parts[0], parts[1]
+
+	switch action {
+	case "fork":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		var req ForkWorktreeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+			return
+		}
+		resp, err := s.forkWorktree(r.Context(), id, req)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "focus":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		resp, err := s.focusWorktree(r.Context(), id)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "diff":
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "GET required")
+			return
+		}
+		resp, err := s.diffWorktree(r.Context(), id)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "merge":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		resp, err := s.mergeWorktree(r.Context(), id)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "unmount":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		resp, err := s.unmountWorktree(r.Context(), id)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "archive":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		resp, err := s.archiveWorktree(r.Context(), id)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "unarchive":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		resp, err := s.unarchiveWorktree(r.Context(), id)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "open":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		node, ok := s.Store.Get(id)
+		if !ok {
+			writeErr(w, http.StatusNotFound, fmt.Sprintf("worktree %q not found", id))
+			return
+		}
+		if err := s.Delta.Open(r.Context(), node.ThreadID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "thread_id": node.ThreadID})
+
+	case "tag":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		var req TagRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+			return
+		}
+		node, ok := s.Store.Get(id)
+		if !ok {
+			writeErr(w, http.StatusNotFound, fmt.Sprintf("worktree %q not found", id))
+			return
+		}
+		node.Tag = strings.TrimSpace(req.Tag)
+		updated, err := s.Store.Upsert(node)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, ActionNodeResponse{Node: s.buildNodeView(updated, false)})
+
+	case "preset":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		var req PresetRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+			return
+		}
+		presetName := strings.TrimSpace(req.Preset)
+		s.mu.RLock()
+		_, validPreset := s.Config.Presets[presetName]
+		s.mu.RUnlock()
+		if presetName == "" || !validPreset {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("unknown preset %q", presetName))
+			return
+		}
+		node, ok := s.Store.Get(id)
+		if !ok {
+			writeErr(w, http.StatusNotFound, fmt.Sprintf("worktree %q not found", id))
+			return
+		}
+		node.Preset = presetName
+		updated, err := s.Store.Upsert(node)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, ActionNodeResponse{Node: s.buildNodeView(updated, false)})
+
+	default:
+		writeErr(w, http.StatusNotFound, fmt.Sprintf("unknown action %q", action))
+	}
+}
+
+func (s *Server) handleAdopt(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req AdoptRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+		return
+	}
+	resp, err := s.adoptThread(r.Context(), req)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) createRootWorktree(ctx context.Context, req CreateWorktreeRequest) (ActionNodeResponse, error) {
+	repoPath := config.ExpandHome(strings.TrimSpace(req.RepoPath))
+	if repoPath == "" {
+		return ActionNodeResponse{}, fmt.Errorf("repo_path is required")
+	}
+	absRepo, err := filepath.Abs(repoPath)
+	if err == nil {
+		repoPath = absRepo
+	}
+	if runGitOutput(ctx, repoPath, "--no-optional-locks", "rev-parse", "--git-dir") == "" {
+		return ActionNodeResponse{}, fmt.Errorf("%q is not a git repository", repoPath)
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return ActionNodeResponse{}, fmt.Errorf("name is required")
+	}
+
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+
+	repoName := filepath.Base(repoPath)
+	tag := strings.TrimSpace(req.Tag)
+	if rc, ok := cfg.RepoForPath(repoPath); ok {
+		if rc.Name != "" {
+			repoName = rc.Name
+		}
+		if tag == "" && rc.DefaultTag != "" {
+			tag = rc.DefaultTag
+		}
+	}
+	presetName, _ := cfg.ResolvePreset(repoPath, req.Preset)
+
+	wtRes, err := s.Delta.WorktreeCreate(ctx, repoPath, req.Revision)
+	if err != nil {
+		return ActionNodeResponse{}, fmt.Errorf("delta worktree create: %w", err)
+	}
+	thRes, err := s.Delta.ThreadCreate(ctx, name, cfg.DefaultVisibility, cfg.Organization)
+	if err != nil {
+		return ActionNodeResponse{}, fmt.Errorf("delta thread create: %w", err)
+	}
+	threadID := thRes.EffectiveThreadID()
+	if _, err := s.Delta.WorktreeAttach(ctx, wtRes.Reference, threadID); err != nil {
+		return ActionNodeResponse{}, fmt.Errorf("delta worktree attach: %w", err)
+	}
+
+	nodeID := store.NewNodeID()
+	node := store.WorktreeNode{
+		ID:          nodeID,
+		Name:        name,
+		RepoName:    repoName,
+		RepoPath:    repoPath,
+		Tag:         tag,
+		ThreadID:    threadID,
+		WorktreeRef: wtRes.Reference,
+		OwnerID:     "delta-mux-" + nodeID,
+		TabName:     uniqueTabName(s.Store, repoName, name),
+		Preset:      presetName,
+		Source:      "local",
+		AutoMount:   true,
+	}
+	node, err = s.Store.Upsert(node)
+	if err != nil {
+		return ActionNodeResponse{}, err
+	}
+
+	mountDir, err := s.ensureMounted(ctx, node)
+	if err != nil {
+		return ActionNodeResponse{}, fmt.Errorf("mount worktree: %w", err)
+	}
+	node.MountDir = mountDir
+	node, _ = s.Store.Upsert(node)
+
+	tabOpened := false
+	notice := ""
+	if req.OpenTab {
+		opened, updated, note := s.openNodeTab(ctx, node, false)
+		tabOpened = opened
+		node = updated
+		notice = note
+	}
+	return ActionNodeResponse{
+		Node:      s.buildNodeView(node, tabOpened),
+		TabOpened: tabOpened,
+		Notice:    notice,
+	}, nil
+}
+
+func (s *Server) forkWorktree(ctx context.Context, parentRef string, req ForkWorktreeRequest) (ActionNodeResponse, error) {
+	parent, ok := s.Store.Get(parentRef)
+	if !ok {
+		return ActionNodeResponse{}, fmt.Errorf("parent worktree %q not found", parentRef)
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return ActionNodeResponse{}, fmt.Errorf("fork name is required")
+	}
+
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+
+	tag := strings.TrimSpace(req.Tag)
+	if tag == "" {
+		tag = parent.Tag
+	}
+	presetReq := strings.TrimSpace(req.Preset)
+	if presetReq == "" {
+		presetReq = parent.Preset
+	}
+	presetName, _ := cfg.ResolvePreset(parent.RepoPath, presetReq)
+
+	// Fork as an isolated subthread (NEVER --shared-worktrees).
+	forkRes, err := s.Delta.ThreadForkSubthread(ctx, parent.ThreadID, name)
+	if err != nil {
+		return ActionNodeResponse{}, fmt.Errorf("delta thread fork: %w", err)
+	}
+	childThreadID := forkRes.EffectiveThreadID()
+
+	// Resolve child's isolated worktree reference.
+	childWT, err := s.Delta.WorktreeList(ctx, childThreadID)
+	if err != nil {
+		return ActionNodeResponse{}, fmt.Errorf("list forked worktrees: %w", err)
+	}
+	childRef := pickWorktreeRef(childWT.Worktrees, parent.RepoName)
+
+	nodeID := store.NewNodeID()
+	child := store.WorktreeNode{
+		ID:          nodeID,
+		ParentID:    parent.ID,
+		Name:        name,
+		RepoName:    parent.RepoName,
+		RepoPath:    parent.RepoPath,
+		Tag:         tag,
+		ThreadID:    childThreadID,
+		WorktreeRef: childRef,
+		OwnerID:     "delta-mux-" + nodeID,
+		TabName:     uniqueTabName(s.Store, parent.RepoName, name),
+		Preset:      presetName,
+		Source:      "local",
+		AutoMount:   true,
+	}
+	child, err = s.Store.Upsert(child)
+	if err != nil {
+		return ActionNodeResponse{}, err
+	}
+
+	mountDir, err := s.ensureMounted(ctx, child)
+	if err != nil {
+		return ActionNodeResponse{}, fmt.Errorf("mount forked worktree: %w", err)
+	}
+	child.MountDir = mountDir
+	if child.WorktreeRef == "" {
+		s.mu.RLock()
+		if mp, ok := s.mounts[child.ID]; ok && len(mp.ReadyInfo().Worktrees) > 0 {
+			child.WorktreeRef = mp.ReadyInfo().Worktrees[0].Reference
+		}
+		s.mu.RUnlock()
+	}
+
+	// Generate handoff.md combining parent summary, git snapshot, and subtask prompt.
+	if handoffPath, hErr := handoff.Generate(ctx, handoff.GenerateOptions{
+		HandoffDir: store.HandoffDir(s.Store.DataDir()),
+		Parent:     parent,
+		Child:      child,
+		Prompt:     req.Prompt,
+		Delta:      s.Delta,
+	}); hErr == nil {
+		child.HandoffFile = handoffPath
+	}
+
+	child, err = s.Store.Upsert(child)
+	if err != nil {
+		return ActionNodeResponse{}, err
+	}
+
+	tabOpened := false
+	notice := ""
+	if req.OpenTab {
+		opened, updated, note := s.openNodeTab(ctx, child, true)
+		tabOpened = opened
+		child = updated
+		notice = note
+	}
+	return ActionNodeResponse{
+		Node:      s.buildNodeView(child, tabOpened),
+		TabOpened: tabOpened,
+		Notice:    notice,
+	}, nil
+}
+
+func (s *Server) focusWorktree(ctx context.Context, ref string) (ActionNodeResponse, error) {
+	node, ok := s.Store.Get(ref)
+	if !ok {
+		return ActionNodeResponse{}, fmt.Errorf("worktree %q not found", ref)
+	}
+	if node.Archived {
+		return ActionNodeResponse{}, fmt.Errorf("worktree %q is archived; unarchive it first", node.Name)
+	}
+	mountDir, err := s.ensureMounted(ctx, node)
+	if err != nil {
+		return ActionNodeResponse{}, fmt.Errorf("mount worktree: %w", err)
+	}
+	if (mountDir != "" && mountDir != node.MountDir) || !node.AutoMount {
+		if mountDir != "" {
+			node.MountDir = mountDir
+		}
+		node.AutoMount = true
+		node, _ = s.Store.Upsert(node)
+	}
+	opened, updated, note := s.openNodeTab(ctx, node, node.ParentID != "" && node.HandoffFile != "")
+	return ActionNodeResponse{
+		Node:      s.buildNodeView(updated, opened),
+		TabOpened: opened,
+		Notice:    note,
+	}, nil
+}
+
+func (s *Server) diffWorktree(ctx context.Context, ref string) (DiffResponse, error) {
+	node, ok := s.Store.Get(ref)
+	if !ok {
+		return DiffResponse{}, fmt.Errorf("worktree %q not found", ref)
+	}
+
+	// Child worktree -> preview Delta merge into parent worktree.
+	if node.ParentID != "" {
+		parent, pOK := s.Store.Get(node.ParentID)
+		if pOK {
+			childRef := s.resolveWorktreeRef(ctx, node)
+			parentRef := s.resolveWorktreeRef(ctx, parent)
+			if childRef != "" && parentRef != "" {
+				diffRes, err := s.Delta.WorktreeDiffMerge(ctx, childRef, parentRef)
+				if err != nil {
+					return DiffResponse{}, err
+				}
+				return DiffResponse{
+					Mode:       "merge",
+					ChildID:    node.ID,
+					ChildName:  node.Name,
+					ParentID:   parent.ID,
+					ParentName: parent.Name,
+					Files:      diffRes.Files,
+					Conflicts:  diffRes.ConflictingPaths,
+					Patch:      diffRes.Patch,
+					RawDiff:    &diffRes,
+				}, nil
+			}
+		}
+	}
+
+	// Root worktree (or no parent ref) -> local git diff in mounted directory.
+	mountDir, err := s.ensureMounted(ctx, node)
+	if err != nil {
+		return DiffResponse{}, err
+	}
+	statusOut := runGitOutput(ctx, mountDir, "--no-optional-locks", "status", "--short")
+	diffOut := runGitOutput(ctx, mountDir, "--no-optional-locks", "diff")
+	var patch strings.Builder
+	if statusOut != "" {
+		patch.WriteString("# git status --short\n")
+		patch.WriteString(statusOut)
+		patch.WriteString("\n\n")
+	}
+	patch.WriteString(diffOut)
+	return DiffResponse{
+		Mode:      "local",
+		ChildID:   node.ID,
+		ChildName: node.Name,
+		Patch:     strings.TrimSpace(patch.String()),
+	}, nil
+}
+
+func (s *Server) mergeWorktree(ctx context.Context, ref string) (MergeResponse, error) {
+	child, ok := s.Store.Get(ref)
+	if !ok {
+		return MergeResponse{}, fmt.Errorf("worktree %q not found", ref)
+	}
+	if child.ParentID == "" {
+		return MergeResponse{}, fmt.Errorf("worktree %q is a root worktree and has no parent to merge into", child.Name)
+	}
+	parent, ok := s.Store.Get(child.ParentID)
+	if !ok {
+		return MergeResponse{}, fmt.Errorf("parent worktree %q not found", child.ParentID)
+	}
+
+	// Ensure parent is mounted so merged edits and conflict markers materialize directly in parent's checkout.
+	parentDir, err := s.ensureMounted(ctx, parent)
+	if err != nil {
+		return MergeResponse{}, fmt.Errorf("mount parent worktree %q: %w", parent.Name, err)
+	}
+	if parentDir != "" && parentDir != parent.MountDir {
+		parent.MountDir = parentDir
+		parent, _ = s.Store.Upsert(parent)
+	}
+
+	res, err := s.Delta.ThreadMerge(ctx, child.ThreadID, parent.ThreadID)
+	if err != nil {
+		return MergeResponse{}, fmt.Errorf("delta thread merge: %w", err)
+	}
+
+	conflictSet := map[string]struct{}{}
+	for _, p := range extractStringList(res, "conflicting_paths") {
+		conflictSet[p] = struct{}{}
+	}
+	for _, p := range extractStringList(res, "conflicts") {
+		conflictSet[p] = struct{}{}
+	}
+	if parentDir != "" {
+		unmerged := runGitOutput(ctx, parentDir, "--no-optional-locks", "diff", "--name-only", "--diff-filter=U")
+		for _, line := range strings.Split(unmerged, "\n") {
+			if p := strings.TrimSpace(line); p != "" {
+				conflictSet[p] = struct{}{}
+			}
+		}
+	}
+
+	conflicts := make([]string, 0, len(conflictSet))
+	for p := range conflictSet {
+		conflicts = append(conflicts, p)
+	}
+	sort.Strings(conflicts)
+
+	resp := MergeResponse{
+		Merged:         true,
+		ChildID:        child.ID,
+		ChildName:      child.Name,
+		ParentID:       parent.ID,
+		ParentName:     parent.Name,
+		ParentMountDir: parentDir,
+		ParentTabName:  parent.TabName,
+		Conflicts:      conflicts,
+	}
+	if len(conflicts) > 0 {
+		resp.ConflictPrompt = handoff.BuildConflictPrompt(child, parent, conflicts)
+		resp.Notice = fmt.Sprintf("Merged with %d conflict(s) written into %s", len(conflicts), parent.Name)
+	} else {
+		resp.Notice = fmt.Sprintf("Cleanly merged %s into %s", child.Name, parent.Name)
+	}
+	return resp, nil
+}
+
+func (s *Server) unmountWorktree(ctx context.Context, ref string) (ActionNodeResponse, error) {
+	node, ok := s.Store.Get(ref)
+	if !ok {
+		return ActionNodeResponse{}, fmt.Errorf("worktree %q not found", ref)
+	}
+	if s.Mux != nil && (node.TabName != "" || node.TabID != "") {
+		_ = s.Mux.CloseTab(ctx, mux.TabHandle{Name: node.TabName, ID: node.TabID})
+	}
+	s.stopMount(node.ID)
+
+	node.AutoMount = false
+	node.TabID = ""
+	updated, err := s.Store.Upsert(node)
+	if err != nil {
+		return ActionNodeResponse{}, err
+	}
+	return ActionNodeResponse{
+		Node: s.buildNodeView(updated, false),
+	}, nil
+}
+
+func (s *Server) archiveWorktree(ctx context.Context, ref string) (ActionNodeResponse, error) {
+	node, ok := s.Store.Get(ref)
+	if !ok {
+		return ActionNodeResponse{}, fmt.Errorf("worktree %q not found", ref)
+	}
+	if s.Mux != nil && (node.TabName != "" || node.TabID != "") {
+		_ = s.Mux.CloseTab(ctx, mux.TabHandle{Name: node.TabName, ID: node.TabID})
+	}
+	s.stopMount(node.ID)
+
+	var notice string
+	if node.ThreadID != "" {
+		if _, err := s.Delta.ThreadArchive(ctx, node.ThreadID); err != nil {
+			notice = fmt.Sprintf("unmounted locally; delta thread archive note: %v", err)
+		}
+	}
+	node.AutoMount = false
+	node.Archived = true
+	updated, err := s.Store.Upsert(node)
+	if err != nil {
+		return ActionNodeResponse{}, err
+	}
+	return ActionNodeResponse{
+		Node:   s.buildNodeView(updated, false),
+		Notice: notice,
+	}, nil
+}
+
+func (s *Server) unarchiveWorktree(ctx context.Context, ref string) (ActionNodeResponse, error) {
+	node, ok := s.Store.Get(ref)
+	if !ok {
+		return ActionNodeResponse{}, fmt.Errorf("worktree %q not found", ref)
+	}
+	if node.ThreadID != "" {
+		_, _ = s.Delta.ThreadUnarchive(ctx, node.ThreadID)
+	}
+	node.Archived = false
+	node.AutoMount = true
+	updated, err := s.Store.Upsert(node)
+	if err != nil {
+		return ActionNodeResponse{}, err
+	}
+	if mountDir, err := s.ensureMounted(ctx, updated); err == nil && mountDir != "" {
+		updated.MountDir = mountDir
+		updated, _ = s.Store.Upsert(updated)
+	}
+	return ActionNodeResponse{Node: s.buildNodeView(updated, false)}, nil
+}
+
+func (s *Server) adoptThread(ctx context.Context, req AdoptRequest) (ActionNodeResponse, error) {
+	threadID := strings.TrimSpace(req.ThreadID)
+	if threadID == "" {
+		return ActionNodeResponse{}, fmt.Errorf("thread_id is required")
+	}
+	if existing, ok := s.Store.Get(threadID); ok {
+		return s.focusWorktree(ctx, existing.ID)
+	}
+
+	wl, err := s.Delta.WorktreeList(ctx, threadID)
+	if err != nil {
+		return ActionNodeResponse{}, fmt.Errorf("list thread worktrees: %w", err)
+	}
+	if len(wl.Worktrees) == 0 {
+		return ActionNodeResponse{}, fmt.Errorf("thread %q has no attached Delta worktrees", threadID)
+	}
+	wt := wl.Worktrees[0]
+	repoName := wt.Repository
+	if repoName == "" {
+		repoName = "worktree"
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = repoName + "-" + shortSuffix(threadID)
+	}
+
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+	presetName, _ := cfg.ResolvePreset("", req.Preset)
+
+	nodeID := store.NewNodeID()
+	node := store.WorktreeNode{
+		ID:          nodeID,
+		Name:        name,
+		RepoName:    repoName,
+		Tag:         strings.TrimSpace(req.Tag),
+		ThreadID:    threadID,
+		WorktreeRef: wt.Reference,
+		OwnerID:     "delta-mux-" + nodeID,
+		TabName:     uniqueTabName(s.Store, repoName, name),
+		Preset:      presetName,
+		Source:      "local",
+		AutoMount:   true,
+	}
+	node, err = s.Store.Upsert(node)
+	if err != nil {
+		return ActionNodeResponse{}, err
+	}
+	mountDir, err := s.ensureMounted(ctx, node)
+	if err != nil {
+		return ActionNodeResponse{}, err
+	}
+	node.MountDir = mountDir
+	node, _ = s.Store.Upsert(node)
+
+	tabOpened := false
+	notice := ""
+	if req.OpenTab {
+		opened, updated, note := s.openNodeTab(ctx, node, false)
+		tabOpened = opened
+		node = updated
+		notice = note
+	}
+	return ActionNodeResponse{
+		Node:      s.buildNodeView(node, tabOpened),
+		TabOpened: tabOpened,
+		Notice:    notice,
+	}, nil
+}
+
+func (s *Server) ensureMounted(ctx context.Context, node store.WorktreeNode) (string, error) {
+	s.mu.RLock()
+	if mp, ok := s.mounts[node.ID]; ok {
+		dir := mp.PrimaryWorktreeDir()
+		s.mu.RUnlock()
+		return dir, nil
+	}
+	s.mu.RUnlock()
+
+	owner := node.OwnerID
+	if owner == "" {
+		owner = "delta-mux-" + node.ID
+	}
+	mp, err := s.Delta.StartThreadMount(ctx, node.ThreadID, owner, false)
+	if err != nil {
+		s.mu.Lock()
+		s.mountErrs[node.ID] = err.Error()
+		s.mu.Unlock()
+		return "", err
+	}
+
+	s.mu.Lock()
+	s.mounts[node.ID] = mp
+	delete(s.mountErrs, node.ID)
+	s.mu.Unlock()
+
+	go func(id string, proc *delta.MountProcess) {
+		exitErr := <-proc.Done()
+		s.mu.Lock()
+		if cur, ok := s.mounts[id]; ok && cur == proc {
+			delete(s.mounts, id)
+			if exitErr != nil {
+				s.mountErrs[id] = exitErr.Error()
+			}
+		}
+		s.mu.Unlock()
+	}(node.ID, mp)
+
+	return mp.PrimaryWorktreeDir(), nil
+}
+
+func (s *Server) stopMount(nodeID string) {
+	s.mu.Lock()
+	mp := s.mounts[nodeID]
+	delete(s.mounts, nodeID)
+	delete(s.mountErrs, nodeID)
+	s.mu.Unlock()
+	if mp != nil {
+		_ = mp.Stop(10 * time.Second)
+	}
+}
+
+func (s *Server) openNodeTab(ctx context.Context, node store.WorktreeNode, isFork bool) (bool, store.WorktreeNode, string) {
+	if s.Mux == nil {
+		return false, node, ""
+	}
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+
+	_, preset := cfg.ResolvePreset(node.RepoPath, node.Preset)
+	cmdStr := preset.Command
+	if isFork && strings.TrimSpace(preset.ForkCommand) != "" && node.HandoffFile != "" {
+		cmdStr = preset.ForkCommand
+	}
+
+	env := map[string]string{
+		"WT_DIR":            node.MountDir,
+		"WT_THREAD_ID":      node.ThreadID,
+		"WT_WORKTREE_REF":   node.WorktreeRef,
+		"WT_REPO":           node.RepoName,
+		"WT_NAME":           node.Name,
+		"WT_TAG":            node.Tag,
+		"DELTA_MUX_NODE_ID": node.ID,
+	}
+	if node.ParentID != "" {
+		if parent, ok := s.Store.Get(node.ParentID); ok {
+			env["WT_PARENT_THREAD_ID"] = parent.ThreadID
+			env["WT_PARENT_DIR"] = parent.MountDir
+		}
+	}
+	if node.HandoffFile != "" {
+		env["WT_HANDOFF_FILE"] = node.HandoffFile
+	}
+	var setupCmd string
+	if rc, ok := cfg.RepoForPath(node.RepoPath); ok {
+		setupCmd = rc.SetupCommand
+		for k, v := range rc.Env {
+			env[k] = v
+		}
+	}
+	for k, v := range preset.Env {
+		env[k] = v
+	}
+
+	handle, err := s.Mux.EnsureTab(ctx, mux.TabSpec{
+		NodeID:       node.ID,
+		TabName:      node.TabName,
+		TabID:        node.TabID,
+		WorkDir:      node.MountDir,
+		Command:      cmdStr,
+		SetupCommand: setupCmd,
+		Env:          env,
+	})
+	if err != nil {
+		if errors.Is(err, mux.ErrNoActiveSession) {
+			return false, node, "No active Zellij session — run `delta-mux` to attach and open tabs."
+		}
+		return false, node, fmt.Sprintf("tab open warning: %v", err)
+	}
+	if handle.ID != "" && handle.ID != node.TabID {
+		node.TabID = handle.ID
+		if saved, uErr := s.Store.Upsert(node); uErr == nil {
+			node = saved
+		}
+	}
+	return true, node, ""
+}
+
+func (s *Server) buildNodeView(node store.WorktreeNode, tabOpen bool) NodeView {
+	s.mu.RLock()
+	mp := s.mounts[node.ID]
+	mountErr := s.mountErrs[node.ID]
+	s.mu.RUnlock()
+
+	view := NodeView{
+		Node:       node,
+		Mounted:    mp != nil,
+		MountError: mountErr,
+		TabOpen:    tabOpen,
+	}
+	if mp != nil {
+		view.MountPID = mp.PID()
+		if dir := mp.PrimaryWorktreeDir(); dir != "" {
+			view.Node.MountDir = dir
+		}
+	}
+	return view
+}
+
+func (s *Server) resolveWorktreeRef(ctx context.Context, node store.WorktreeNode) string {
+	if node.WorktreeRef != "" {
+		return node.WorktreeRef
+	}
+	if wl, err := s.Delta.WorktreeList(ctx, node.ThreadID); err == nil {
+		ref := pickWorktreeRef(wl.Worktrees, node.RepoName)
+		if ref != "" {
+			node.WorktreeRef = ref
+			_, _ = s.Store.Upsert(node)
+			return ref
+		}
+	}
+	return ""
+}
+
+func (s *Server) discoverRepos(ctx context.Context, cfg config.Config) []RepoSuggestion {
+	s.mu.RLock()
+	if time.Since(s.repoCacheTime) < 30*time.Second && len(s.repoCache) > 0 {
+		cached := append([]RepoSuggestion(nil), s.repoCache...)
+		s.mu.RUnlock()
+		return cached
+	}
+	s.mu.RUnlock()
+
+	seen := map[string]bool{}
+	out := make([]RepoSuggestion, 0, len(cfg.Repos)+8)
+	for _, r := range cfg.Repos {
+		cleaned := filepath.Clean(config.ExpandHome(r.Path))
+		if cleaned == "" || seen[cleaned] {
+			continue
+		}
+		seen[cleaned] = true
+		out = append(out, RepoSuggestion{
+			Name:          r.Name,
+			Path:          cleaned,
+			DefaultPreset: r.DefaultPreset,
+			DefaultTag:    r.DefaultTag,
+			Configured:    true,
+		})
+	}
+
+	if s.Delta != nil {
+		lCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		if wl, err := s.Delta.WorktreeList(lCtx, ""); err == nil {
+			discovered := make([]RepoSuggestion, 0, 8)
+			addRepo := func(p, name string) {
+				p = filepath.Clean(p)
+				if p == "" || seen[p] || strings.Contains(p, "/.delta/worktrees/") || strings.Contains(p, "/.claude/worktrees/") {
+					return
+				}
+				if _, err := os.Stat(filepath.Join(p, ".git")); err != nil {
+					return
+				}
+				seen[p] = true
+				if name == "" {
+					name = filepath.Base(p)
+				}
+				discovered = append(discovered, RepoSuggestion{Name: name, Path: p})
+			}
+			for _, wt := range wl.Worktrees {
+				for _, d := range wt.Directories {
+					addRepo(d.Directory, wt.Repository)
+				}
+			}
+			for _, mc := range wl.ManagedCheckouts {
+				if inferred := inferLocalRepoPath(mc.Directory); inferred != "" {
+					addRepo(inferred, filepath.Base(inferred))
+				}
+			}
+			sort.Slice(discovered, func(i, j int) bool {
+				return strings.ToLower(discovered[i].Name) < strings.ToLower(discovered[j].Name)
+			})
+			out = append(out, discovered...)
+		}
+		cancel()
+	}
+
+	s.mu.Lock()
+	s.repoCache = append([]RepoSuggestion(nil), out...)
+	s.repoCacheTime = time.Now()
+	s.mu.Unlock()
+	return out
+}
+
+func pickWorktreeRef(list []delta.WorktreeListEntry, repoName string) string {
+	for _, wt := range list {
+		if repoName != "" && strings.EqualFold(wt.Repository, repoName) && wt.Reference != "" {
+			return wt.Reference
+		}
+	}
+	for _, wt := range list {
+		if wt.Reference != "" {
+			return wt.Reference
+		}
+	}
+	return ""
+}
+
+func uniqueTabName(st *store.Store, repoName, name string) string {
+	base := name
+	if repoName != "" {
+		base = repoName + "/" + name
+	}
+	if _, exists := st.Get(base); !exists {
+		return base
+	}
+	for i := 2; i < 100; i++ {
+		candidate := fmt.Sprintf("%s-%d", base, i)
+		if _, exists := st.Get(candidate); !exists {
+			return candidate
+		}
+	}
+	return base + "-" + store.NewNodeID()
+}
+
+func inspectGitSummary(ctx context.Context, dir string) GitSummary {
+	gCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+
+	branch := runGitOutput(gCtx, dir, "--no-optional-locks", "rev-parse", "--abbrev-ref", "HEAD")
+	porcelain := runGitOutput(gCtx, dir, "--no-optional-locks", "status", "--porcelain")
+	if porcelain == "" {
+		return GitSummary{Branch: branch}
+	}
+	lines := strings.Split(porcelain, "\n")
+	files := make([]string, 0, min(len(lines), 30))
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		if len(files) < 30 {
+			files = append(files, l)
+		}
+	}
+	return GitSummary{
+		Branch:       branch,
+		Dirty:        len(files) > 0,
+		ChangedCount: len(lines),
+		ChangedFiles: files,
+	}
+}
+
+func runGitOutput(ctx context.Context, dir string, args ...string) string {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out.String())
+}
+
+func extractStringList(m delta.GenericResult, key string) []string {
+	if m == nil {
+		return nil
+	}
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, v := range arr {
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, strings.TrimSpace(s))
+		}
+	}
+	return out
+}
+
+func shortSuffix(s string) string {
+	if len(s) <= 6 {
+		return s
+	}
+	return s[len(s)-6:]
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	if code >= 500 {
+		log.Printf("http %d: %s", code, msg)
+	}
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+// syncFromDelta imports unarchived Delta threads that have attached worktrees into the local store
+// with Source="synced" and AutoMount=false (lazy on-demand mount), reconstructing parent/child
+// relationships via `delta --json thread tree`.
+func (s *Server) syncFromDelta(ctx context.Context, force bool) (int, error) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
+	if s.Delta == nil {
+		return 0, nil
+	}
+	if !force && !s.lastSyncTime.IsZero() && time.Since(s.lastSyncTime) < 30*time.Second {
+		return 0, nil
+	}
+
+	threads, err := s.Delta.ThreadList(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("delta thread list: %w", err)
+	}
+	wl, err := s.Delta.WorktreeList(ctx, "")
+	if err != nil {
+		return 0, fmt.Errorf("delta worktree list: %w", err)
+	}
+
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+
+	threadByID := make(map[string]delta.ThreadListItem, len(threads))
+	for _, t := range threads {
+		if t.ID != "" {
+			threadByID[t.ID] = t
+		}
+	}
+
+	checkoutsByThread := make(map[string][]delta.ManagedCheckout)
+	for _, mc := range wl.ManagedCheckouts {
+		if mc.ThreadID != nil && *mc.ThreadID != "" {
+			tid := *mc.ThreadID
+			checkoutsByThread[tid] = append(checkoutsByThread[tid], mc)
+		}
+	}
+
+	activeThreads := make([]delta.ThreadListItem, 0, len(threads))
+	for _, t := range threads {
+		if t.Archived || t.ID == "" {
+			continue
+		}
+		if len(checkoutsByThread[t.ID]) == 0 {
+			continue
+		}
+		activeThreads = append(activeThreads, t)
+	}
+
+	// Reconstruct parent/child links via deduplicated `delta thread tree` queries.
+	var treeMu sync.Mutex
+	visitedThreads := make(map[string]bool, len(activeThreads))
+	parentThreadByChild := make(map[string]string)
+
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+treeLoop:
+	for _, t := range activeThreads {
+		treeMu.Lock()
+		alreadySeen := visitedThreads[t.ID]
+		if !alreadySeen {
+			visitedThreads[t.ID] = true
+		}
+		treeMu.Unlock()
+		if alreadySeen {
+			continue
+		}
+
+		select {
+		case <-ctx.Done():
+			break treeLoop
+		case sem <- struct{}{}:
+		}
+		wg.Add(1)
+		go func(tid string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			tree, tErr := s.Delta.ThreadTreeAll(tCtx, tid)
+			if tErr != nil {
+				return
+			}
+			treeMu.Lock()
+			if tree.RootID != "" {
+				visitedThreads[tree.RootID] = true
+			}
+			for _, entry := range tree.Threads {
+				if entry.ID != "" {
+					visitedThreads[entry.ID] = true
+					if entry.ParentID != "" {
+						parentThreadByChild[entry.ID] = entry.ParentID
+					}
+				}
+			}
+			treeMu.Unlock()
+		}(t.ID)
+	}
+	wg.Wait()
+
+	// Pass 1: Upsert active synced threads while preserving local customizations.
+	nodeIDByThread := make(map[string]string, len(activeThreads))
+	syncedCount := 0
+	for _, t := range activeThreads {
+		mc := pickPrimaryCheckout(checkoutsByThread[t.ID], cfg)
+		repoName := filepath.Base(mc.Directory)
+		if repoName == "" || repoName == "." || repoName == "/" {
+			repoName = "worktree"
+		}
+		repoPath := inferLocalRepoPath(mc.Directory)
+		displayName := syncedThreadDisplayName(t, repoName)
+		createdAt := parseDeltaUTC(t.CreatedAtUTC)
+
+		if existing, ok := s.Store.Get(t.ID); ok {
+			changed := false
+			if existing.WorktreeRef == "" && mc.Reference != "" {
+				existing.WorktreeRef = mc.Reference
+				changed = true
+			}
+			if existing.RepoPath == "" && repoPath != "" {
+				existing.RepoPath = repoPath
+				changed = true
+			}
+			if existing.RepoName == "" && repoName != "" {
+				existing.RepoName = repoName
+				changed = true
+			}
+			if existing.Source == "synced" && existing.Archived {
+				existing.Archived = false
+				changed = true
+			}
+			if changed {
+				if updated, uErr := s.Store.Upsert(existing); uErr == nil {
+					existing = updated
+				}
+			}
+			nodeIDByThread[t.ID] = existing.ID
+			continue
+		}
+
+		presetName, _ := cfg.ResolvePreset(repoPath, "")
+		tag := ""
+		if rc, ok := cfg.RepoForPath(repoPath); ok && rc.DefaultTag != "" {
+			tag = rc.DefaultTag
+		}
+		nodeID := store.NewNodeID()
+		node := store.WorktreeNode{
+			ID:          nodeID,
+			Name:        displayName,
+			RepoName:    repoName,
+			RepoPath:    repoPath,
+			Tag:         tag,
+			ThreadID:    t.ID,
+			WorktreeRef: mc.Reference,
+			OwnerID:     "delta-mux-" + nodeID,
+			TabName:     uniqueTabName(s.Store, repoName, displayName),
+			Preset:      presetName,
+			Source:      "synced",
+			AutoMount:   false,
+			Archived:    false,
+			CreatedAt:   createdAt,
+		}
+		if saved, uErr := s.Store.Upsert(node); uErr == nil {
+			nodeIDByThread[t.ID] = saved.ID
+			syncedCount++
+		}
+	}
+
+	// Pass 2: Wire parent/child relationships among active nodes.
+	for _, t := range activeThreads {
+		childNodeID := nodeIDByThread[t.ID]
+		parentTID := parentThreadByChild[t.ID]
+		if childNodeID == "" || parentTID == "" {
+			continue
+		}
+		parentNodeID := nodeIDByThread[parentTID]
+		if parentNodeID == "" || parentNodeID == childNodeID {
+			continue
+		}
+		if childNode, ok := s.Store.Get(childNodeID); ok && childNode.ParentID != parentNodeID {
+			childNode.ParentID = parentNodeID
+			_, _ = s.Store.Upsert(childNode)
+		}
+	}
+
+	// Pass 3: Mirror external archive transitions from Delta for synced nodes.
+	for _, existing := range s.Store.List(false) {
+		if existing.Source != "synced" || existing.ThreadID == "" {
+			continue
+		}
+		if th, ok := threadByID[existing.ThreadID]; ok && th.Archived {
+			s.stopMount(existing.ID)
+			existing.Archived = true
+			existing.AutoMount = false
+			_, _ = s.Store.Upsert(existing)
+		}
+	}
+
+	s.lastSyncTime = time.Now()
+	return syncedCount, nil
+}
+
+func pickPrimaryCheckout(mcs []delta.ManagedCheckout, cfg config.Config) delta.ManagedCheckout {
+	if len(mcs) == 0 {
+		return delta.ManagedCheckout{}
+	}
+	if len(cfg.Repos) > 0 {
+		for _, mc := range mcs {
+			repoPath := inferLocalRepoPath(mc.Directory)
+			if repoPath != "" {
+				if _, ok := cfg.RepoForPath(repoPath); ok {
+					return mc
+				}
+			}
+			base := filepath.Base(mc.Directory)
+			for _, r := range cfg.Repos {
+				if strings.EqualFold(r.Name, base) {
+					return mc
+				}
+			}
+		}
+	}
+	return mcs[0]
+}
+
+func inferLocalRepoPath(checkoutDir string) string {
+	const marker = "/.delta/worktrees/"
+	idx := strings.Index(checkoutDir, marker)
+	if idx <= 0 {
+		return ""
+	}
+	candidate := filepath.Clean(checkoutDir[:idx])
+	if _, err := os.Stat(filepath.Join(candidate, ".git")); err != nil {
+		return ""
+	}
+	return candidate
+}
+
+func syncedThreadDisplayName(t delta.ThreadListItem, repoName string) string {
+	name := strings.TrimSpace(t.Name)
+	gen := strings.TrimSpace(t.GeneratedTitle)
+	generic := name == "" || strings.EqualFold(name, "New Thread") || strings.EqualFold(name, "New conversation") || strings.EqualFold(name, "Recorded conversation")
+	if !generic {
+		return name
+	}
+	if gen != "" {
+		return gen
+	}
+	if name != "" {
+		return name
+	}
+	return repoName + "-" + shortSuffix(t.ID)
+}
+
+func parseDeltaUTC(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Now().UTC()
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05 UTC", time.RFC3339} {
+		if ts, err := time.Parse(layout, raw); err == nil {
+			return ts.UTC()
+		}
+	}
+	return time.Now().UTC()
+}

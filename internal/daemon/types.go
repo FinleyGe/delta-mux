@@ -1,0 +1,155 @@
+package daemon
+
+import (
+	"github.com/FinleyGe/delta-mux/internal/config"
+	"github.com/FinleyGe/delta-mux/internal/delta"
+	"github.com/FinleyGe/delta-mux/internal/store"
+)
+
+// DaemonAPIVersion is bumped whenever daemon IPC routes or schemas change incompatibly.
+// Clients automatically replace stale daemons running an older API version.
+const DaemonAPIVersion = 5
+
+// HealthResponse is returned by GET /health.
+type HealthResponse struct {
+	OK         bool   `json:"ok"`
+	PID        int    `json:"pid"`
+	APIVersion int    `json:"api_version"`
+	Version    string `json:"version,omitempty"`
+	Mounts     int    `json:"mounts"`
+}
+
+// GitSummary summarizes local uncommitted git state in a mounted worktree directory.
+type GitSummary struct {
+	Branch       string   `json:"branch,omitempty"`
+	Dirty        bool     `json:"dirty"`
+	ChangedCount int      `json:"changed_count"`
+	ChangedFiles []string `json:"changed_files,omitempty"`
+}
+
+// NodeView enriches a persisted store.WorktreeNode with live mount, mux, and git status.
+type NodeView struct {
+	Node       store.WorktreeNode `json:"node"`
+	Mounted    bool               `json:"mounted"`
+	MountPID   int                `json:"mount_pid,omitempty"`
+	MountError string             `json:"mount_error,omitempty"`
+	TabOpen    bool               `json:"tab_open"`
+	Git        GitSummary         `json:"git"`
+}
+
+// RepoSuggestion represents a candidate local repository for creating a new worktree.
+type RepoSuggestion struct {
+	Name          string `json:"name"`
+	Path          string `json:"path"`
+	DefaultPreset string `json:"default_preset,omitempty"`
+	DefaultTag    string `json:"default_tag,omitempty"`
+	Configured    bool   `json:"configured"`
+}
+
+// StateSnapshot is returned by GET /api/state.
+type StateSnapshot struct {
+	PID               int                            `json:"pid"`
+	DataDir           string                         `json:"data_dir"`
+	ConfigPath        string                         `json:"config_path,omitempty"`
+	MuxName           string                         `json:"mux_name"`
+	ZellijSession     string                         `json:"zellij_session"`
+	DefaultPreset     string                         `json:"default_preset"`
+	Theme             string                         `json:"theme,omitempty"`
+	Presets           map[string]config.PresetConfig `json:"presets"`
+	PresetOrder       []string                       `json:"preset_order"`
+	Keybindings       config.KeybindingsConfig       `json:"keybindings"`
+	ZellijKeybindings config.ZellijKeybindingsConfig `json:"zellij_keybindings"`
+	Repos             []RepoSuggestion               `json:"repos"`
+	Nodes             []NodeView                     `json:"nodes"`
+}
+
+// CreateWorktreeRequest configures POST /api/worktrees.
+type CreateWorktreeRequest struct {
+	RepoPath string `json:"repo_path"`
+	Name     string `json:"name"`
+	Tag      string `json:"tag,omitempty"`
+	Revision string `json:"revision,omitempty"`
+	Preset   string `json:"preset,omitempty"`
+	OpenTab  bool   `json:"open_tab"`
+}
+
+// ForkWorktreeRequest configures POST /api/worktrees/{id}/fork.
+type ForkWorktreeRequest struct {
+	Name    string `json:"name"`
+	Tag     string `json:"tag,omitempty"`
+	Prompt  string `json:"prompt,omitempty"`
+	Preset  string `json:"preset,omitempty"`
+	OpenTab bool   `json:"open_tab"`
+}
+
+// ActionNodeResponse returns the updated NodeView plus optional non-fatal notice.
+type ActionNodeResponse struct {
+	Node      NodeView `json:"node"`
+	TabOpened bool     `json:"tab_opened"`
+	Notice    string   `json:"notice,omitempty"`
+}
+
+// DiffResponse is returned by GET /api/worktrees/{id}/diff.
+type DiffResponse struct {
+	Mode       string                   `json:"mode"` // "merge" or "local"
+	ChildID    string                   `json:"child_id"`
+	ChildName  string                   `json:"child_name"`
+	ParentID   string                   `json:"parent_id,omitempty"`
+	ParentName string                   `json:"parent_name,omitempty"`
+	Files      []delta.DiffFile         `json:"files,omitempty"`
+	Conflicts  []string                 `json:"conflicts,omitempty"`
+	Patch      string                   `json:"patch"`
+	RawDiff    *delta.WorktreeDiffResult `json:"raw_diff,omitempty"`
+}
+
+// MergeResponse is returned by POST /api/worktrees/{id}/merge.
+type MergeResponse struct {
+	Merged         bool     `json:"merged"`
+	ChildID        string   `json:"child_id"`
+	ChildName      string   `json:"child_name"`
+	ParentID       string   `json:"parent_id"`
+	ParentName     string   `json:"parent_name"`
+	ParentMountDir string   `json:"parent_mount_dir,omitempty"`
+	ParentTabName  string   `json:"parent_tab_name,omitempty"`
+	Conflicts      []string `json:"conflicts,omitempty"`
+	ConflictPrompt string   `json:"conflict_prompt,omitempty"`
+	Notice         string   `json:"notice,omitempty"`
+}
+
+// TagRequest configures POST /api/worktrees/{id}/tag.
+type TagRequest struct {
+	Tag string `json:"tag"`
+}
+
+// PresetRequest configures POST /api/worktrees/{id}/preset.
+type PresetRequest struct {
+	Preset string `json:"preset"`
+}
+
+// ConfigResponse is returned by GET /api/config and POST /api/config.
+type ConfigResponse struct {
+	ConfigPath string        `json:"config_path"`
+	Config     config.Config `json:"config"`
+}
+
+// UpdateConfigRequest configures POST /api/config.
+type UpdateConfigRequest struct {
+	DefaultPreset string                         `json:"default_preset,omitempty"`
+	Theme         string                         `json:"theme,omitempty"`
+	Presets       map[string]config.PresetConfig `json:"presets,omitempty"`
+}
+
+// AdoptRequest configures POST /api/adopt.
+type AdoptRequest struct {
+	ThreadID string `json:"thread_id"`
+	Name     string `json:"name,omitempty"`
+	Tag      string `json:"tag,omitempty"`
+	Preset   string `json:"preset,omitempty"`
+	OpenTab  bool   `json:"open_tab"`
+}
+
+// SyncResponse is returned by POST /api/sync.
+type SyncResponse struct {
+	Synced int `json:"synced"`
+	Total  int `json:"total"`
+}

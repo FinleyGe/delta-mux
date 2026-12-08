@@ -1,0 +1,419 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/mattn/go-runewidth"
+
+	"github.com/FinleyGe/delta-mux/internal/config"
+	"github.com/FinleyGe/delta-mux/internal/daemon"
+	"github.com/FinleyGe/delta-mux/internal/delta"
+	"github.com/FinleyGe/delta-mux/internal/store"
+)
+
+func sampleNodes() []daemon.NodeView {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	return []daemon.NodeView{
+		{
+			Node: store.WorktreeNode{
+				ID:        "wt_root1",
+				Name:      "OAuth Auth",
+				RepoName:  "FastGPT",
+				Tag:       "Feat",
+				ThreadID:  "th_1",
+				Preset:    "agy",
+				CreatedAt: t0,
+			},
+			Mounted: true,
+			TabOpen: true,
+		},
+		{
+			Node: store.WorktreeNode{
+				ID:        "wt_child1",
+				ParentID:  "wt_root1",
+				Name:      "Spike PKCE",
+				RepoName:  "FastGPT",
+				Tag:       "Feat",
+				ThreadID:  "th_2",
+				Preset:    "agy",
+				CreatedAt: t0.Add(time.Minute),
+			},
+			Mounted: true,
+		},
+		{
+			Node: store.WorktreeNode{
+				ID:        "wt_root2",
+				Name:      "Memory Loader",
+				RepoName:  "fastgpt-plugin",
+				Tag:       "Perf",
+				ThreadID:  "th_3",
+				Preset:    "claude",
+				CreatedAt: t0.Add(2 * time.Minute),
+			},
+		},
+		{
+			Node: store.WorktreeNode{
+				ID:        "wt_untagged",
+				Name:      "Scratch Exp",
+				RepoName:  "delta-mux",
+				Tag:       "",
+				ThreadID:  "th_4",
+				CreatedAt: t0.Add(3 * time.Minute),
+			},
+		},
+		{
+			Node: store.WorktreeNode{
+				ID:        "wt_archived",
+				ParentID:  "wt_root1",
+				Name:      "Old Spike",
+				RepoName:  "FastGPT",
+				Tag:       "Feat",
+				ThreadID:  "th_5",
+				Archived:  true,
+				CreatedAt: t0.Add(4 * time.Minute),
+			},
+		},
+	}
+}
+
+func TestBuildTreeRowsGroupingAndHierarchy(t *testing.T) {
+	nodes := sampleNodes()
+	rows := BuildTreeRows(nodes, GroupByTag, map[string]bool{}, "", false)
+
+	// Expect groups: Feat (2: root1 + child1), Perf (1), Untagged (1) -> 3 headers + 4 nodes = 7 rows.
+	if len(rows) != 7 {
+		t.Fatalf("expected 7 rows, got %d: %+v", len(rows), rows)
+	}
+	if rows[0].Kind != RowGroup || rows[0].GroupKey != "Feat" || rows[0].GroupCount != 2 {
+		t.Fatalf("unexpected first group: %+v", rows[0])
+	}
+	if rows[1].View.Node.ID != "wt_root1" || rows[1].Depth != 0 {
+		t.Fatalf("unexpected root1 row: %+v", rows[1])
+	}
+	if rows[2].View.Node.ID != "wt_child1" || rows[2].Depth != 1 || rows[2].TreePrefix != "└─ " {
+		t.Fatalf("unexpected child1 row: %+v", rows[2])
+	}
+	// Untagged must be placed last.
+	if rows[5].Kind != RowGroup || rows[5].GroupKey != "Untagged" {
+		t.Fatalf("expected Untagged group last, got %+v", rows[5])
+	}
+
+	// Collapsing Feat hides its 2 nodes.
+	collapsedRows := BuildTreeRows(nodes, GroupByTag, map[string]bool{"Feat": true}, "", false)
+	if len(collapsedRows) != 5 {
+		t.Fatalf("expected 5 rows with Feat collapsed, got %d", len(collapsedRows))
+	}
+
+	// Filtering for child keeps parent + group visible.
+	filtered := BuildTreeRows(nodes, GroupByTag, map[string]bool{"Feat": true}, "pkce", false)
+	if len(filtered) != 3 || filtered[2].View.Node.ID != "wt_child1" {
+		t.Fatalf("expected group + parent + matching child, got %+v", filtered)
+	}
+
+	// Show archived includes wt_archived under wt_root1.
+	withArch := BuildTreeRows(nodes, GroupByTag, map[string]bool{}, "", true)
+	if len(withArch) != 8 {
+		t.Fatalf("expected 8 rows with archived shown, got %d", len(withArch))
+	}
+
+	// Grouping by Repo floats FastGPT (which has active tab + mount) ahead of inactive delta-mux and fastgpt-plugin.
+	byRepo := BuildTreeRows(nodes, GroupByRepo, map[string]bool{}, "", false)
+	if len(byRepo) != 7 || byRepo[0].GroupKey != "FastGPT" {
+		t.Fatalf("unexpected repo grouping (expected active FastGPT first): %+v", byRepo)
+	}
+}
+
+func TestBuildTreeRowsActiveMountedFirst(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	nodes := []daemon.NodeView{
+		{
+			// Newer unmounted root in named tag group.
+			Node: store.WorktreeNode{
+				ID:        "wt_idle_named",
+				Name:      "Idle Feat",
+				RepoName:  "FastGPT",
+				Tag:       "Feat",
+				CreatedAt: t0.Add(10 * time.Minute),
+			},
+		},
+		{
+			// Newer unmounted root in Untagged.
+			Node: store.WorktreeNode{
+				ID:        "wt_idle_untagged",
+				Name:      "Idle Untagged",
+				RepoName:  "FastGPT",
+				Tag:       "",
+				CreatedAt: t0.Add(9 * time.Minute),
+			},
+		},
+		{
+			// Older unmounted root in Untagged whose child is mounted.
+			Node: store.WorktreeNode{
+				ID:        "wt_parent_with_mounted_child",
+				Name:      "Parent",
+				RepoName:  "agy-delta",
+				Tag:       "",
+				CreatedAt: t0.Add(1 * time.Minute),
+			},
+		},
+		{
+			Node: store.WorktreeNode{
+				ID:        "wt_mounted_child",
+				ParentID:  "wt_parent_with_mounted_child",
+				Name:      "Mounted Child",
+				RepoName:  "agy-delta",
+				Tag:       "",
+				CreatedAt: t0.Add(2 * time.Minute),
+			},
+			Mounted: true,
+		},
+		{
+			// Oldest root in Untagged, but has an active Zellij tab.
+			Node: store.WorktreeNode{
+				ID:        "wt_active_tab",
+				Name:      "Active Tab",
+				RepoName:  "delta-mux",
+				Tag:       "",
+				CreatedAt: t0,
+			},
+			Mounted: true,
+			TabOpen: true,
+		},
+	}
+
+	rows := BuildTreeRows(nodes, GroupByTag, map[string]bool{}, "", false)
+	// Untagged contains active/mounted items so it must float ahead of inactive Feat group.
+	if rows[0].Kind != RowGroup || rows[0].GroupKey != "Untagged" {
+		t.Fatalf("expected active Untagged group first, got %+v", rows[0])
+	}
+	// Within Untagged: TabOpen (wt_active_tab) -> Mounted subtree (wt_parent_with_mounted_child + child) -> Idle (wt_idle_untagged).
+	if rows[1].View.Node.ID != "wt_active_tab" {
+		t.Fatalf("expected wt_active_tab first in group, got %+v", rows[1])
+	}
+	if rows[2].View.Node.ID != "wt_parent_with_mounted_child" || rows[3].View.Node.ID != "wt_mounted_child" {
+		t.Fatalf("expected mounted child's parent subtree second, got %+v, %+v", rows[2], rows[3])
+	}
+	if rows[4].View.Node.ID != "wt_idle_untagged" {
+		t.Fatalf("expected idle root last in group, got %+v", rows[4])
+	}
+	if rows[5].Kind != RowGroup || rows[5].GroupKey != "Feat" {
+		t.Fatalf("expected inactive Feat group after active Untagged, got %+v", rows[5])
+	}
+}
+
+func TestFormatDiffContent(t *testing.T) {
+	out := FormatDiffContent(daemon.DiffResponse{
+		Mode:       "merge",
+		ChildName:  "Spike PKCE",
+		ParentName: "OAuth Auth",
+		Conflicts:  []string{"pkg/auth.go"},
+		Files: []delta.DiffFile{
+			{Path: "pkg/auth.go", Status: "modified", Content: &delta.DiffFileContent{Kind: "text", Added: 4, Deleted: 1}},
+		},
+		Patch: "diff --git a/pkg/auth.go b/pkg/auth.go\n@@ -1,2 +1,5 @@\n+pkce()",
+	})
+	if !strings.Contains(out, "CONFLICT") || !strings.Contains(out, "pkg/auth.go") || !strings.Contains(out, "+pkce()") {
+		t.Fatalf("unexpected formatted diff:\n%s", out)
+	}
+}
+
+func TestModelKeyTransitions(t *testing.T) {
+	m := New(Options{})
+	updated, _ := m.Update(stateLoadedMsg{
+		state: daemon.StateSnapshot{
+			ConfigPath:    "/tmp/test-config.toml",
+			DefaultPreset: "agy",
+			Theme:         "auto",
+			Presets:       config.DefaultConfig().Presets,
+			PresetOrder:   []string{"agy", "claude", "shell"},
+			Nodes:         sampleNodes(),
+		},
+	})
+	m = updated.(Model)
+	if m.busy {
+		t.Fatal("expected busy=false after stateLoadedMsg")
+	}
+
+	// Pressing 'g' toggles grouping to Repo.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	m = updated.(Model)
+	if m.groupMode != GroupByRepo {
+		t.Fatalf("expected GroupByRepo after 'g', got %v", m.groupMode)
+	}
+
+	// Pressing 'n' opens New Worktree modal; 'esc' closes it.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	m = updated.(Model)
+	if m.modal != modalNew {
+		t.Fatalf("expected modalNew, got %v", m.modal)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if m.modal != modalNone {
+		t.Fatalf("expected modalNone after esc, got %v", m.modal)
+	}
+
+	// Pressing 'x' on mounted root opens Unmount confirm modal; 'esc' closes it.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m = updated.(Model)
+	if m.modal != modalUnmountConfirm {
+		t.Fatalf("expected modalUnmountConfirm on mounted node, got %v", m.modal)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if m.modal != modalNone {
+		t.Fatalf("expected modalNone after esc from unmount modal, got %v", m.modal)
+	}
+
+	// Pressing 's' opens Settings modal, renders startup shell command fields, and 'esc' closes it.
+	m.width = 120
+	m.height = 36
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	m = updated.(Model)
+	if m.modal != modalSettings {
+		t.Fatalf("expected modalSettings after 's', got %v", m.modal)
+	}
+	vSettings := m.View()
+	if !strings.Contains(vSettings, "Settings") || !strings.Contains(vSettings, "Startup Command") {
+		t.Fatalf("expected Settings modal content, got:\n%s", vSettings)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if m.modal != modalNone {
+		t.Fatalf("expected modalNone after esc from settings, got %v", m.modal)
+	}
+
+	// Render view to verify no panic at standard size and startup command shows in detail pane.
+	v := m.View()
+	if !strings.Contains(v, "delta-mux") || !strings.Contains(v, "OAuth Auth") || !strings.Contains(v, "Startup:") {
+		t.Fatalf("expected main UI output with Startup command, got:\n%s", v)
+	}
+
+	// Verify error banner renders visibly below header.
+	m.setToast("delta thread create: missing org", true)
+	vErr := m.View()
+	if !strings.Contains(vErr, "missing org") {
+		t.Fatalf("expected error banner in view, got:\n%s", vErr)
+	}
+
+	// Pressing '?' opens Help modal and shows shortcuts, pressing '?' again closes it.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	m = updated.(Model)
+	if m.modal != modalHelp {
+		t.Fatalf("expected modalHelp after '?', got %v", m.modal)
+	}
+	vHelp := m.View()
+	if !strings.Contains(vHelp, "Keyboard Shortcuts") || !strings.Contains(vHelp, "Worktree Actions") || !strings.Contains(vHelp, "Zellij Global") {
+		t.Fatalf("expected shortcuts help modal content, got:\n%s", vHelp)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	m = updated.(Model)
+	if m.modal != modalNone {
+		t.Fatalf("expected modalNone after second '?', got %v", m.modal)
+	}
+}
+
+func TestCustomKeybindingsFromConfig(t *testing.T) {
+	kb := config.DefaultKeybindings()
+	kb.Group = []string{"G"}
+	kb.Help = []string{"F1", "?"}
+	kb.Unmount = []string{"X"}
+
+	m := New(Options{})
+	m.width = 120
+	m.height = 34
+	updated, _ := m.Update(stateLoadedMsg{
+		state: daemon.StateSnapshot{
+			ConfigPath:    "/tmp/custom.toml",
+			DefaultPreset: "agy",
+			Presets:       config.DefaultConfig().Presets,
+			PresetOrder:   []string{"agy", "claude", "shell"},
+			Keybindings:   kb,
+			Nodes:         sampleNodes(),
+		},
+	})
+	m = updated.(Model)
+
+	// Old default 'g' should NOT toggle group when remapped to 'G'.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	m = updated.(Model)
+	if m.groupMode != GroupByTag {
+		t.Fatalf("expected 'g' to be ignored when Group is remapped to 'G', got %v", m.groupMode)
+	}
+
+	// Remapped 'G' toggles group to Repo.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	m = updated.(Model)
+	if m.groupMode != GroupByRepo {
+		t.Fatalf("expected GroupByRepo after custom 'G', got %v", m.groupMode)
+	}
+
+	// Remapped 'X' opens unmount confirm modal; footer displays custom 'X unmount'.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'X'}})
+	m = updated.(Model)
+	if m.modal != modalUnmountConfirm {
+		t.Fatalf("expected modalUnmountConfirm after custom 'X', got %v", m.modal)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if !strings.Contains(m.View(), "X unmount") {
+		t.Fatalf("expected footer to reflect custom unmount binding 'X', got:\n%s", m.View())
+	}
+}
+
+func TestCJKWidthAndHeightClamping(t *testing.T) {
+	// CJK string "插件内存加载" has 6 runes but 12 terminal display cells.
+	padded := padOrTrim("插件内存加载", 16)
+	if got := runewidth.StringWidth(padded); got != 16 {
+		t.Fatalf("expected display width 16 for CJK string, got %d (%q)", got, padded)
+	}
+	trimmed := padOrTrim("这是一个很长的中文工作区标题用于测试截断对齐", 14)
+	if got := runewidth.StringWidth(trimmed); got != 14 {
+		t.Fatalf("expected truncated CJK width 14, got %d (%q)", got, trimmed)
+	}
+
+	// Verify View() height stays within m.height even with CJK titles and 25 changed files.
+	files := make([]string, 25)
+	for i := range files {
+		files[i] = fmt.Sprintf("M internal/pkg/file_%02d.go", i)
+	}
+	m := New(Options{})
+	m.width = 110
+	m.height = 28
+	updated, _ := m.Update(stateLoadedMsg{
+		state: daemon.StateSnapshot{
+			Nodes: []daemon.NodeView{
+				{
+					Node: store.WorktreeNode{
+						ID:       "wt_cjk",
+						Name:     "插件内存加载与多仓库隔离测试",
+						RepoName: "fastgpt-plugin",
+						ThreadID: "th_cjk",
+						MountDir: "/tmp/mnt/fastgpt-plugin",
+						TabName:  "fastgpt-plugin/插件内存加载",
+					},
+					Mounted: true,
+					Git: daemon.GitSummary{
+						Branch:       "main",
+						Dirty:        true,
+						ChangedCount: len(files),
+						ChangedFiles: files,
+					},
+				},
+			},
+		},
+	})
+	m = updated.(Model)
+	v := m.View()
+	lines := strings.Split(v, "\n")
+	if len(lines) > m.height {
+		t.Fatalf("View() overflowed terminal height: got %d lines, max %d\n%s", len(lines), m.height, v)
+	}
+	if !strings.Contains(lines[0], "delta-mux") {
+		t.Fatalf("expected header bar on line 0, got: %q", lines[0])
+	}
+}

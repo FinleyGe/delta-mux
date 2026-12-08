@@ -1,0 +1,267 @@
+package mux
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/FinleyGe/delta-mux/internal/config"
+)
+
+func TestZellijDriverActionsWithFakeBinary(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "zellij.log")
+	fakeBin := filepath.Join(dir, "zellij")
+	script := `#!/bin/sh
+set -eu
+echo "$*" >> "` + logFile + `"
+if [ "$1" = "list-sessions" ]; then
+  echo "delta-mux"
+  exit 0
+fi
+if [ "$1" = "--session" ]; then
+  shift 2
+fi
+if [ "$1" = "action" ]; then
+  shift
+fi
+case "$1" in
+  query-tab-names)
+    echo "ExistingTab"
+    ;;
+  new-tab)
+    echo "42"
+    ;;
+  go-to-tab-name|close-tab)
+    exit 0
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	drv := NewZellijDriver(fakeBin, "delta-mux", filepath.Join(dir, "zellij.kdl"), filepath.Join(dir, "launchers"))
+	ctx := context.Background()
+
+	// Creating a brand-new tab invokes new-tab with launcher script and returns tab ID 42.
+	handle, err := drv.EnsureTab(ctx, TabSpec{
+		NodeID:  "wt_1",
+		TabName: "FastGPT/OAuth",
+		WorkDir: dir,
+		Command: "agy",
+		Env: map[string]string{
+			"WT_DIR":       dir,
+			"WT_THREAD_ID": "th_1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureTab failed: %v", err)
+	}
+	if handle.ID != "42" || handle.Name != "FastGPT/OAuth" {
+		t.Fatalf("unexpected handle: %+v", handle)
+	}
+
+	// Verify launcher script contents.
+	launcherBytes, err := os.ReadFile(filepath.Join(dir, "launchers", "wt_1.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := string(launcherBytes)
+	if !strings.Contains(launcher, "unset DELTA_CURRENT_THREAD_ID") || !strings.Contains(launcher, "export WT_THREAD_ID='th_1'") {
+		t.Fatalf("unexpected launcher script:\n%s", launcher)
+	}
+
+	// Closing by tab ID passes --tab-id 42.
+	if err := drv.CloseTab(ctx, handle); err != nil {
+		t.Fatalf("CloseTab failed: %v", err)
+	}
+	logRaw, _ := os.ReadFile(logFile)
+	if !strings.Contains(string(logRaw), "close-tab --tab-id 42") {
+		t.Fatalf("expected close-tab --tab-id 42 in log:\n%s", string(logRaw))
+	}
+}
+
+func TestRenderConfigValidatesWithRealZellij(t *testing.T) {
+	bin, err := FindZellij()
+	if err != nil {
+		t.Skip("zellij not installed")
+	}
+	cfgPath := filepath.Join(t.TempDir(), "zellij.kdl")
+	if err := EnsureConfigFile(cfgPath, "/Users/test/.local/bin/delta-mux", true); err != nil {
+		t.Fatalf("EnsureConfigFile failed: %v", err)
+	}
+	drv := NewZellijDriver(bin, "delta-mux", cfgPath, t.TempDir())
+	if err := drv.ValidateConfig(context.Background(), cfgPath); err != nil {
+		t.Fatalf("real zellij rejected generated config: %v", err)
+	}
+
+	// Custom keybindings must also validate cleanly with real zellij.
+	customKB := config.ZellijKeybindingsConfig{
+		ToggleTUI:  []string{"Alt t"},
+		PrevTab:    []string{"Alt h"},
+		NextTab:    []string{"Alt l"},
+		UnlockMode: []string{"Alt u"},
+	}
+	if err := EnsureConfigFileWithKeybinds(cfgPath, "/Users/test/.local/bin/delta-mux", customKB, true); err != nil {
+		t.Fatalf("EnsureConfigFileWithKeybinds failed: %v", err)
+	}
+	if err := drv.ValidateConfig(context.Background(), cfgPath); err != nil {
+		t.Fatalf("real zellij rejected custom keybindings config: %v", err)
+	}
+	raw, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(raw), `bind "Alt t"`) || !strings.Contains(string(raw), `bind "Alt h"`) {
+		t.Fatalf("expected custom keybinds in rendered zellij.kdl:\n%s", string(raw))
+	}
+}
+
+func TestNormalizeZellijEnvFixesNestedTmpDir(t *testing.T) {
+	sysTmp := t.TempDir()
+	nested := filepath.Join(sysTmp, "delta-terminal-ephemeral")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got := normalizeZellijEnv([]string{"HOME=/Users/test", "TMPDIR=" + nested, "TMP=" + nested}, sysTmp)
+	var foundTmp string
+	for _, kv := range got {
+		if strings.HasPrefix(kv, "TMPDIR=") {
+			foundTmp = strings.TrimPrefix(kv, "TMPDIR=")
+		}
+	}
+	if foundTmp != sysTmp {
+		t.Fatalf("expected TMPDIR normalized to %q, got %q (env=%v)", sysTmp, foundTmp, got)
+	}
+}
+
+func TestParsePaneID(t *testing.T) {
+	cases := []struct {
+		in     string
+		wantID int
+		wantOK bool
+	}{
+		{"0", 0, true},
+		{"3", 3, true},
+		{"terminal_12", 12, true},
+		{"  terminal_7 ", 7, true},
+		{"plugin_2", 0, false},
+		{"-1", 0, false},
+		{"", 0, false},
+		{"abc", 0, false},
+	}
+	for _, tc := range cases {
+		id, ok := ParsePaneID(tc.in)
+		if ok != tc.wantOK || id != tc.wantID {
+			t.Fatalf("ParsePaneID(%q) = (%d, %v), want (%d, %v)", tc.in, id, ok, tc.wantID, tc.wantOK)
+		}
+	}
+}
+
+func TestIsFloatingTUIPane(t *testing.T) {
+	cases := []struct {
+		name string
+		pane PaneInfo
+		want bool
+	}{
+		{
+			name: "floating delta-mux tui command",
+			pane: PaneInfo{ID: 1, IsFloating: true, TerminalCommand: "/Users/test/.local/bin/delta-mux tui --close-on-select"},
+			want: true,
+		},
+		{
+			name: "floating custom title with tui terminal_command",
+			pane: PaneInfo{ID: 2, IsFloating: true, Title: "delta-mux", TerminalCommand: "delta-mux tui --close-on-select"},
+			want: true,
+		},
+		{
+			name: "floating fallback title match",
+			pane: PaneInfo{ID: 3, IsFloating: true, Title: "/opt/bin/delta-mux tui"},
+			want: true,
+		},
+		{
+			name: "tiled delta-mux tui ignored",
+			pane: PaneInfo{ID: 4, IsFloating: false, TerminalCommand: "/Users/test/.local/bin/delta-mux tui --close-on-select"},
+			want: false,
+		},
+		{
+			name: "floating fish shell ignored",
+			pane: PaneInfo{ID: 5, IsFloating: true, TerminalCommand: "/opt/homebrew/bin/fish"},
+			want: false,
+		},
+		{
+			name: "floating plugin ignored",
+			pane: PaneInfo{ID: 6, IsFloating: true, IsPlugin: true, Title: "delta-mux tui"},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		if got := IsFloatingTUIPane(tc.pane); got != tc.want {
+			t.Fatalf("%s: IsFloatingTUIPane = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestZellijDriverListAndClosePanes(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "zellij.log")
+	fakeBin := filepath.Join(dir, "zellij")
+	script := `#!/bin/sh
+set -eu
+echo "$*" >> "` + logFile + `"
+if [ "$1" = "list-sessions" ]; then
+  printf 'delta-mux\n'
+  exit 0
+fi
+if [ "$1" = "--session" ]; then
+  shift 2
+fi
+if [ "$1" = "action" ]; then
+  shift
+fi
+case "$1" in
+  list-panes)
+    printf '[{"id":1,"is_plugin":false,"is_floating":true,"exited":true,"is_held":true,"terminal_command":"/usr/local/bin/delta-mux tui --close-on-select","tab_id":0,"tab_name":"Tab #1"},{"id":2,"is_plugin":false,"is_floating":false,"exited":false,"is_held":false,"terminal_command":"/bin/zsh","tab_id":1,"tab_name":"work"}]\n'
+    ;;
+  close-pane)
+    exit 0
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	drv := NewZellijDriver(fakeBin, "delta-mux", filepath.Join(dir, "zellij.kdl"), filepath.Join(dir, "launchers"))
+	ctx := context.Background()
+
+	panes, err := drv.ListPanes(ctx)
+	if err != nil {
+		t.Fatalf("ListPanes failed: %v", err)
+	}
+	if len(panes) != 2 {
+		t.Fatalf("expected 2 panes, got %d", len(panes))
+	}
+	if !IsFloatingTUIPane(panes[0]) || !panes[0].Exited || !panes[0].IsHeld {
+		t.Fatalf("unexpected pane[0]: %+v", panes[0])
+	}
+	if IsFloatingTUIPane(panes[1]) {
+		t.Fatalf("pane[1] should not be classified as floating TUI: %+v", panes[1])
+	}
+
+	if err := drv.ClosePane(ctx, 1); err != nil {
+		t.Fatalf("ClosePane failed: %v", err)
+	}
+	if err := drv.ClosePaneDetached(ctx, 7); err != nil {
+		t.Fatalf("ClosePaneDetached failed: %v", err)
+	}
+
+	logRaw, _ := os.ReadFile(logFile)
+	logStr := string(logRaw)
+	if !strings.Contains(logStr, "close-pane --pane-id terminal_1") {
+		t.Fatalf("expected ClosePane call for terminal_1 in log:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "close-pane --pane-id terminal_7") {
+		t.Fatalf("expected ClosePaneDetached call for terminal_7 in log:\n%s", logStr)
+	}
+}
