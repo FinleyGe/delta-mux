@@ -166,8 +166,16 @@ func (s *Server) remountActiveNodes(ctx context.Context) {
 			defer func() { <-sem }()
 			mCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			if _, err := s.ensureMounted(mCtx, node); err != nil {
+			mt, err := s.ensureMounted(mCtx, node)
+			if err != nil {
 				log.Printf("remount %s (%s): %v", node.ID, node.Name, err)
+				return
+			}
+			s.mu.RLock()
+			cfg := s.Config
+			s.mu.RUnlock()
+			if cur, ok := s.Store.Get(node.ID); ok && applyMountedInfo(&cur, mt, cfg) {
+				_, _ = s.Store.Upsert(cur)
 			}
 		}(n)
 	}
@@ -249,12 +257,24 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	var wg sync.WaitGroup
 	for i, n := range nodes {
 		views[i] = s.buildNodeView(n, openTabs[n.TabName])
-		if views[i].Mounted && n.MountDir != "" && !n.Archived {
-			wg.Add(1)
-			go func(idx int, dir string) {
-				defer wg.Done()
-				views[idx].Git = inspectGitSummary(ctx, dir)
-			}(i, n.MountDir)
+		if views[i].Mounted && !n.Archived {
+			wts := views[i].Node.EffectiveWorktrees()
+			hasMountedDir := false
+			for _, wt := range wts {
+				if wt.MountDir != "" {
+					hasMountedDir = true
+					break
+				}
+			}
+			if hasMountedDir {
+				wg.Add(1)
+				go func(idx int, attached []store.AttachedWorktree) {
+					defer wg.Done()
+					agg, perRepo := inspectMultiRepoGitSummary(ctx, attached)
+					views[idx].Git = agg
+					views[idx].RepoGit = perRepo
+				}(i, wts)
+			}
 		}
 	}
 	wg.Wait()
@@ -575,6 +595,40 @@ func (s *Server) handleWorktreeAction(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, ActionNodeResponse{Node: s.buildNodeView(updated, false)})
 
+	case "attach":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		var req AttachRepoRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+			return
+		}
+		resp, err := s.attachRepo(r.Context(), id, req)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "detach":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		var req DetachRepoRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+			return
+		}
+		resp, err := s.detachRepo(r.Context(), id, req)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
 	default:
 		writeErr(w, http.StatusNotFound, fmt.Sprintf("unknown action %q", action))
 	}
@@ -599,77 +653,122 @@ func (s *Server) handleAdopt(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createRootWorktree(ctx context.Context, req CreateWorktreeRequest) (ActionNodeResponse, error) {
-	repoPath := config.ExpandHome(strings.TrimSpace(req.RepoPath))
-	if repoPath == "" {
+	rawPaths := make([]string, 0, 1+len(req.ExtraRepos))
+	if strings.TrimSpace(req.RepoPath) != "" {
+		rawPaths = append(rawPaths, req.RepoPath)
+	}
+	rawPaths = append(rawPaths, req.ExtraRepos...)
+	if len(rawPaths) == 0 {
 		return ActionNodeResponse{}, fmt.Errorf("repo_path is required")
-	}
-	absRepo, err := filepath.Abs(repoPath)
-	if err == nil {
-		repoPath = absRepo
-	}
-	if runGitOutput(ctx, repoPath, "--no-optional-locks", "rev-parse", "--git-dir") == "" {
-		return ActionNodeResponse{}, fmt.Errorf("%q is not a git repository", repoPath)
-	}
-	rawName := strings.TrimSpace(req.Name)
-	name := rawName
-	if name == "" {
-		name = "New Thread"
 	}
 
 	s.mu.RLock()
 	cfg := s.Config
 	s.mu.RUnlock()
 
-	repoName := filepath.Base(repoPath)
-	tag := strings.TrimSpace(req.Tag)
-	if rc, ok := cfg.RepoForPath(repoPath); ok {
-		if rc.Name != "" {
-			repoName = rc.Name
-		}
-		if tag == "" && rc.DefaultTag != "" {
-			tag = rc.DefaultTag
-		}
+	type resolvedRepo struct {
+		path string
+		name string
+		rc   config.RepoConfig
+		has  bool
 	}
-	presetName, _ := cfg.ResolvePreset(repoPath, req.Preset)
+	seenPaths := make(map[string]bool, len(rawPaths))
+	repos := make([]resolvedRepo, 0, len(rawPaths))
+	for _, rp := range rawPaths {
+		p := config.ExpandHome(strings.TrimSpace(rp))
+		if p == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		p = filepath.Clean(p)
+		if seenPaths[p] {
+			continue
+		}
+		if runGitOutput(ctx, p, "--no-optional-locks", "rev-parse", "--git-dir") == "" {
+			return ActionNodeResponse{}, fmt.Errorf("%q is not a git repository", p)
+		}
+		seenPaths[p] = true
+		rName := filepath.Base(p)
+		rc, hasRC := cfg.RepoForPath(p)
+		if hasRC && rc.Name != "" {
+			rName = rc.Name
+		}
+		repos = append(repos, resolvedRepo{path: p, name: rName, rc: rc, has: hasRC})
+	}
+	if len(repos) == 0 {
+		return ActionNodeResponse{}, fmt.Errorf("repo_path is required")
+	}
 
-	wtRes, err := s.Delta.WorktreeCreate(ctx, repoPath, req.Revision)
-	if err != nil {
-		return ActionNodeResponse{}, fmt.Errorf("delta worktree create: %w", err)
+	primary := repos[0]
+	rawName := strings.TrimSpace(req.Name)
+	name := rawName
+	if name == "" {
+		name = "New Thread"
 	}
+
+	tag := strings.TrimSpace(req.Tag)
+	if tag == "" && primary.has && primary.rc.DefaultTag != "" {
+		tag = primary.rc.DefaultTag
+	}
+	presetName, _ := cfg.ResolvePreset(primary.path, req.Preset)
+
+	createdWTs := make([]store.AttachedWorktree, 0, len(repos))
+	for i, r := range repos {
+		rev := ""
+		if i == 0 {
+			rev = req.Revision
+		}
+		wtRes, err := s.Delta.WorktreeCreate(ctx, r.path, rev)
+		if err != nil {
+			return ActionNodeResponse{}, fmt.Errorf("delta worktree create (%s): %w", r.name, err)
+		}
+		createdWTs = append(createdWTs, store.AttachedWorktree{
+			RepoName:    r.name,
+			RepoPath:    r.path,
+			WorktreeRef: wtRes.Reference,
+		})
+	}
+
 	thRes, err := s.Delta.ThreadCreate(ctx, rawName, cfg.DefaultVisibility, cfg.Organization)
 	if err != nil {
 		return ActionNodeResponse{}, fmt.Errorf("delta thread create: %w", err)
 	}
 	threadID := thRes.EffectiveThreadID()
-	if _, err := s.Delta.WorktreeAttach(ctx, wtRes.Reference, threadID); err != nil {
-		return ActionNodeResponse{}, fmt.Errorf("delta worktree attach: %w", err)
+	for _, wt := range createdWTs {
+		if _, err := s.Delta.WorktreeAttach(ctx, wt.WorktreeRef, threadID); err != nil {
+			return ActionNodeResponse{}, fmt.Errorf("delta worktree attach (%s): %w", wt.RepoName, err)
+		}
 	}
 
 	nodeID := store.NewNodeID()
 	node := store.WorktreeNode{
 		ID:          nodeID,
 		Name:        name,
-		RepoName:    repoName,
-		RepoPath:    repoPath,
+		RepoName:    primary.name,
+		RepoPath:    primary.path,
 		Tag:         tag,
 		ThreadID:    threadID,
-		WorktreeRef: wtRes.Reference,
+		WorktreeRef: createdWTs[0].WorktreeRef,
+		Worktrees:   createdWTs,
 		OwnerID:     "delta-mux-" + nodeID,
-		TabName:     uniqueTabName(s.Store, repoName, name),
+		TabName:     uniqueTabName(s.Store, primary.name, name),
 		Preset:      presetName,
 		Source:      "local",
 		AutoMount:   true,
 	}
+	node.SyncPrimaryFromWorktrees()
 	node, err = s.Store.Upsert(node)
 	if err != nil {
 		return ActionNodeResponse{}, err
 	}
 
-	mountDir, err := s.ensureMounted(ctx, node)
+	mt, err := s.ensureMounted(ctx, node)
 	if err != nil {
 		return ActionNodeResponse{}, fmt.Errorf("mount worktree: %w", err)
 	}
-	node.MountDir = mountDir
+	applyMountedInfo(&node, mt, cfg)
 	node, _ = s.Store.Upsert(node)
 
 	tabOpened := false
@@ -719,12 +818,16 @@ func (s *Server) forkWorktree(ctx context.Context, parentRef string, req ForkWor
 	}
 	childThreadID := forkRes.EffectiveThreadID()
 
-	// Resolve child's isolated worktree reference.
+	// Resolve all forked child worktree references, preserving parent's primary order and local RepoPaths.
 	childWT, err := s.Delta.WorktreeList(ctx, childThreadID)
 	if err != nil {
 		return ActionNodeResponse{}, fmt.Errorf("list forked worktrees: %w", err)
 	}
+	childWorktrees := buildAttachedFromList(childWT.Worktrees, parent.EffectiveWorktrees(), cfg)
 	childRef := pickWorktreeRef(childWT.Worktrees, parent.RepoName)
+	if len(childWorktrees) > 0 && childWorktrees[0].WorktreeRef != "" {
+		childRef = childWorktrees[0].WorktreeRef
+	}
 
 	nodeID := store.NewNodeID()
 	child := store.WorktreeNode{
@@ -736,29 +839,24 @@ func (s *Server) forkWorktree(ctx context.Context, parentRef string, req ForkWor
 		Tag:         tag,
 		ThreadID:    childThreadID,
 		WorktreeRef: childRef,
+		Worktrees:   childWorktrees,
 		OwnerID:     "delta-mux-" + nodeID,
 		TabName:     uniqueTabName(s.Store, parent.RepoName, name),
 		Preset:      presetName,
 		Source:      "local",
 		AutoMount:   true,
 	}
+	child.SyncPrimaryFromWorktrees()
 	child, err = s.Store.Upsert(child)
 	if err != nil {
 		return ActionNodeResponse{}, err
 	}
 
-	mountDir, err := s.ensureMounted(ctx, child)
+	mt, err := s.ensureMounted(ctx, child)
 	if err != nil {
 		return ActionNodeResponse{}, fmt.Errorf("mount forked worktree: %w", err)
 	}
-	child.MountDir = mountDir
-	if child.WorktreeRef == "" {
-		s.mu.RLock()
-		if mp, ok := s.mounts[child.ID]; ok && len(mp.ReadyInfo().Worktrees) > 0 {
-			child.WorktreeRef = mp.ReadyInfo().Worktrees[0].Reference
-		}
-		s.mu.RUnlock()
-	}
+	applyMountedInfo(&child, mt, cfg)
 
 	// Generate handoff.md combining parent summary, git snapshot, and subtask prompt.
 	if handoffPath, hErr := handoff.Generate(ctx, handoff.GenerateOptions{
@@ -791,6 +889,176 @@ func (s *Server) forkWorktree(ctx context.Context, parentRef string, req ForkWor
 	}, nil
 }
 
+func (s *Server) attachRepo(ctx context.Context, ref string, req AttachRepoRequest) (ActionNodeResponse, error) {
+	node, ok := s.Store.Get(ref)
+	if !ok {
+		return ActionNodeResponse{}, fmt.Errorf("worktree %q not found", ref)
+	}
+	if node.Archived {
+		return ActionNodeResponse{}, fmt.Errorf("worktree %q is archived; unarchive it first", node.Name)
+	}
+	repoPath := config.ExpandHome(strings.TrimSpace(req.RepoPath))
+	if repoPath == "" {
+		return ActionNodeResponse{}, fmt.Errorf("repo_path is required")
+	}
+	if abs, err := filepath.Abs(repoPath); err == nil {
+		repoPath = abs
+	}
+	repoPath = filepath.Clean(repoPath)
+	if runGitOutput(ctx, repoPath, "--no-optional-locks", "rev-parse", "--git-dir") == "" {
+		return ActionNodeResponse{}, fmt.Errorf("%q is not a git repository", repoPath)
+	}
+
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+
+	repoName := filepath.Base(repoPath)
+	if rc, ok := cfg.RepoForPath(repoPath); ok && rc.Name != "" {
+		repoName = rc.Name
+	}
+
+	attached := node.EffectiveWorktrees()
+	for _, wt := range attached {
+		if wt.RepoPath != "" && filepath.Clean(wt.RepoPath) == repoPath {
+			return ActionNodeResponse{}, fmt.Errorf("repository %q is already attached to %q", repoName, node.Name)
+		}
+		if wt.RepoName != "" && strings.EqualFold(wt.RepoName, repoName) {
+			return ActionNodeResponse{}, fmt.Errorf("repository %q is already attached to %q", repoName, node.Name)
+		}
+	}
+
+	wtRes, err := s.Delta.WorktreeCreate(ctx, repoPath, req.Revision)
+	if err != nil {
+		return ActionNodeResponse{}, fmt.Errorf("delta worktree create (%s): %w", repoName, err)
+	}
+	if _, err := s.Delta.WorktreeAttach(ctx, wtRes.Reference, node.ThreadID); err != nil {
+		return ActionNodeResponse{}, fmt.Errorf("delta worktree attach (%s): %w", repoName, err)
+	}
+
+	attached = append(attached, store.AttachedWorktree{
+		RepoName:    repoName,
+		RepoPath:    repoPath,
+		WorktreeRef: wtRes.Reference,
+	})
+	node.Worktrees = attached
+	node.SyncPrimaryFromWorktrees()
+	node, err = s.Store.Upsert(node)
+	if err != nil {
+		return ActionNodeResponse{}, err
+	}
+
+	if s.isMounted(node.ID) {
+		s.stopMount(node.ID)
+		mt, mErr := s.ensureMounted(ctx, node)
+		if mErr != nil {
+			return ActionNodeResponse{}, fmt.Errorf("attached %s, but remount failed: %w", repoName, mErr)
+		}
+		applyMountedInfo(&node, mt, cfg)
+		node, _ = s.Store.Upsert(node)
+	}
+
+	tabOpen := s.isTabOpen(ctx, node.TabName)
+	notice := fmt.Sprintf("Attached %s", repoName)
+	if tabOpen {
+		notice = fmt.Sprintf("Attached %s — restart tab (or unmount + Enter) so the agent loads the new --add-dir", repoName)
+	}
+	return ActionNodeResponse{
+		Node:   s.buildNodeView(node, tabOpen),
+		Notice: notice,
+	}, nil
+}
+
+func (s *Server) detachRepo(ctx context.Context, ref string, req DetachRepoRequest) (ActionNodeResponse, error) {
+	node, ok := s.Store.Get(ref)
+	if !ok {
+		return ActionNodeResponse{}, fmt.Errorf("worktree %q not found", ref)
+	}
+	if node.Archived {
+		return ActionNodeResponse{}, fmt.Errorf("worktree %q is archived; unarchive it first", node.Name)
+	}
+
+	attached := node.EffectiveWorktrees()
+	if len(attached) <= 1 {
+		return ActionNodeResponse{}, fmt.Errorf("cannot detach the only repository on %q", node.Name)
+	}
+
+	wantRef := strings.TrimSpace(req.WorktreeRef)
+	wantBase := delta.WorktreeBaseID(wantRef)
+	wantName := strings.TrimSpace(req.RepoName)
+	if wantRef == "" && wantName == "" {
+		return ActionNodeResponse{}, fmt.Errorf("worktree_ref or repo_name is required")
+	}
+
+	matchIdx := -1
+	for i, wt := range attached {
+		if wantRef != "" && (wt.WorktreeRef == wantRef || (wantBase != "" && delta.WorktreeBaseID(wt.WorktreeRef) == wantBase)) {
+			matchIdx = i
+			break
+		}
+		if wantName != "" && strings.EqualFold(wt.RepoName, wantName) {
+			matchIdx = i
+			break
+		}
+	}
+	if matchIdx < 0 {
+		targetLabel := wantName
+		if targetLabel == "" {
+			targetLabel = wantRef
+		}
+		return ActionNodeResponse{}, fmt.Errorf("repository %q is not attached to %q", targetLabel, node.Name)
+	}
+
+	target := attached[matchIdx]
+	targetRef := strings.TrimSpace(target.WorktreeRef)
+	if targetRef == "" {
+		if wl, err := s.Delta.WorktreeList(ctx, node.ThreadID); err == nil {
+			targetRef = pickWorktreeRef(wl.Worktrees, target.RepoName)
+		}
+	}
+	if targetRef == "" {
+		return ActionNodeResponse{}, fmt.Errorf("could not resolve Delta worktree reference for %q", target.RepoName)
+	}
+
+	if _, err := s.Delta.WorktreeDetach(ctx, targetRef, node.ThreadID); err != nil {
+		return ActionNodeResponse{}, fmt.Errorf("delta worktree detach (%s): %w", target.RepoName, err)
+	}
+
+	remaining := make([]store.AttachedWorktree, 0, len(attached)-1)
+	remaining = append(remaining, attached[:matchIdx]...)
+	remaining = append(remaining, attached[matchIdx+1:]...)
+	node.Worktrees = remaining
+	node.SyncPrimaryFromWorktrees()
+	node, err := s.Store.Upsert(node)
+	if err != nil {
+		return ActionNodeResponse{}, err
+	}
+
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+
+	if s.isMounted(node.ID) {
+		s.stopMount(node.ID)
+		mt, mErr := s.ensureMounted(ctx, node)
+		if mErr != nil {
+			return ActionNodeResponse{}, fmt.Errorf("detached %s, but remount failed: %w", target.RepoName, mErr)
+		}
+		applyMountedInfo(&node, mt, cfg)
+		node, _ = s.Store.Upsert(node)
+	}
+
+	tabOpen := s.isTabOpen(ctx, node.TabName)
+	notice := fmt.Sprintf("Detached %s", target.RepoName)
+	if tabOpen {
+		notice = fmt.Sprintf("Detached %s — restart tab (or unmount + Enter) to drop it from the running agent", target.RepoName)
+	}
+	return ActionNodeResponse{
+		Node:   s.buildNodeView(node, tabOpen),
+		Notice: notice,
+	}, nil
+}
+
 func (s *Server) focusWorktree(ctx context.Context, ref string) (ActionNodeResponse, error) {
 	node, ok := s.Store.Get(ref)
 	if !ok {
@@ -799,14 +1067,15 @@ func (s *Server) focusWorktree(ctx context.Context, ref string) (ActionNodeRespo
 	if node.Archived {
 		return ActionNodeResponse{}, fmt.Errorf("worktree %q is archived; unarchive it first", node.Name)
 	}
-	mountDir, err := s.ensureMounted(ctx, node)
+	mt, err := s.ensureMounted(ctx, node)
 	if err != nil {
 		return ActionNodeResponse{}, fmt.Errorf("mount worktree: %w", err)
 	}
-	if (mountDir != "" && mountDir != node.MountDir) || !node.AutoMount {
-		if mountDir != "" {
-			node.MountDir = mountDir
-		}
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+	changed := applyMountedInfo(&node, mt, cfg)
+	if changed || !node.AutoMount {
 		node.AutoMount = true
 		node, _ = s.Store.Upsert(node)
 	}
@@ -824,14 +1093,13 @@ func (s *Server) diffWorktree(ctx context.Context, ref string) (DiffResponse, er
 		return DiffResponse{}, fmt.Errorf("worktree %q not found", ref)
 	}
 
-	// Child worktree -> preview Delta merge into parent worktree.
+	// Child worktree -> preview Delta merge into parent worktree across all shared repos.
 	if node.ParentID != "" {
 		parent, pOK := s.Store.Get(node.ParentID)
 		if pOK {
-			childRef := s.resolveWorktreeRef(ctx, node)
-			parentRef := s.resolveWorktreeRef(ctx, parent)
-			if childRef != "" && parentRef != "" {
-				diffRes, err := s.Delta.WorktreeDiffMerge(ctx, childRef, parentRef)
+			pairs := s.matchParentChildWorktrees(ctx, node, parent)
+			if len(pairs) == 1 {
+				diffRes, err := s.Delta.WorktreeDiffMerge(ctx, pairs[0].childRef, pairs[0].parentRef)
 				if err != nil {
 					return DiffResponse{}, err
 				}
@@ -847,23 +1115,90 @@ func (s *Server) diffWorktree(ctx context.Context, ref string) (DiffResponse, er
 					RawDiff:    &diffRes,
 				}, nil
 			}
+			if len(pairs) > 1 {
+				var allFiles []delta.DiffFile
+				var allConflicts []string
+				var patchBuf strings.Builder
+				for _, pair := range pairs {
+					diffRes, err := s.Delta.WorktreeDiffMerge(ctx, pair.childRef, pair.parentRef)
+					if err != nil {
+						return DiffResponse{}, fmt.Errorf("diff %s: %w", pair.repoName, err)
+					}
+					for _, f := range diffRes.Files {
+						f.Path = pair.repoName + "/" + f.Path
+						if f.RenamedFrom != nil && *f.RenamedFrom != "" {
+							rf := pair.repoName + "/" + *f.RenamedFrom
+							f.RenamedFrom = &rf
+						}
+						allFiles = append(allFiles, f)
+					}
+					for _, c := range diffRes.ConflictingPaths {
+						allConflicts = append(allConflicts, pair.repoName+"/"+c)
+					}
+					if p := strings.TrimSpace(diffRes.Patch); p != "" {
+						if patchBuf.Len() > 0 {
+							patchBuf.WriteString("\n\n")
+						}
+						fmt.Fprintf(&patchBuf, "# === Repository: %s ===\n%s", pair.repoName, p)
+					}
+				}
+				return DiffResponse{
+					Mode:       "merge",
+					ChildID:    node.ID,
+					ChildName:  node.Name,
+					ParentID:   parent.ID,
+					ParentName: parent.Name,
+					Files:      allFiles,
+					Conflicts:  allConflicts,
+					Patch:      strings.TrimSpace(patchBuf.String()),
+				}, nil
+			}
 		}
 	}
 
-	// Root worktree (or no parent ref) -> local git diff in mounted directory.
-	mountDir, err := s.ensureMounted(ctx, node)
+	// Root worktree (or no parent ref) -> local git diff across all mounted directories.
+	mt, err := s.ensureMounted(ctx, node)
 	if err != nil {
 		return DiffResponse{}, err
 	}
-	statusOut := runGitOutput(ctx, mountDir, "--no-optional-locks", "status", "--short")
-	diffOut := runGitOutput(ctx, mountDir, "--no-optional-locks", "diff")
-	var patch strings.Builder
-	if statusOut != "" {
-		patch.WriteString("# git status --short\n")
-		patch.WriteString(statusOut)
-		patch.WriteString("\n\n")
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+	if applyMountedInfo(&node, mt, cfg) {
+		node, _ = s.Store.Upsert(node)
 	}
-	patch.WriteString(diffOut)
+
+	attached := node.EffectiveWorktrees()
+	var mounted []store.AttachedWorktree
+	for _, wt := range attached {
+		if wt.MountDir != "" {
+			mounted = append(mounted, wt)
+		}
+	}
+	if len(mounted) == 0 && node.MountDir != "" {
+		mounted = []store.AttachedWorktree{{RepoName: node.RepoName, MountDir: node.MountDir}}
+	}
+
+	var patch strings.Builder
+	for _, wt := range mounted {
+		statusOut := runGitOutput(ctx, wt.MountDir, "--no-optional-locks", "status", "--short")
+		diffOut := runGitOutput(ctx, wt.MountDir, "--no-optional-locks", "diff")
+		if len(mounted) > 1 {
+			if statusOut == "" && diffOut == "" {
+				continue
+			}
+			if patch.Len() > 0 {
+				patch.WriteString("\n\n")
+			}
+			fmt.Fprintf(&patch, "# === Repository: %s (%s) ===\n", wt.RepoName, wt.MountDir)
+		}
+		if statusOut != "" {
+			patch.WriteString("# git status --short\n")
+			patch.WriteString(statusOut)
+			patch.WriteString("\n\n")
+		}
+		patch.WriteString(diffOut)
+	}
 	return DiffResponse{
 		Mode:      "local",
 		ChildID:   node.ID,
@@ -885,15 +1220,18 @@ func (s *Server) mergeWorktree(ctx context.Context, ref string) (MergeResponse, 
 		return MergeResponse{}, fmt.Errorf("parent worktree %q not found", child.ParentID)
 	}
 
-	// Ensure parent is mounted so merged edits and conflict markers materialize directly in parent's checkout.
-	parentDir, err := s.ensureMounted(ctx, parent)
+	// Ensure parent is mounted so merged edits and conflict markers materialize directly in parent's checkouts.
+	mt, err := s.ensureMounted(ctx, parent)
 	if err != nil {
 		return MergeResponse{}, fmt.Errorf("mount parent worktree %q: %w", parent.Name, err)
 	}
-	if parentDir != "" && parentDir != parent.MountDir {
-		parent.MountDir = parentDir
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+	if applyMountedInfo(&parent, mt, cfg) {
 		parent, _ = s.Store.Upsert(parent)
 	}
+	parentDir := parent.MountDir
 
 	res, err := s.Delta.ThreadMerge(ctx, child.ThreadID, parent.ThreadID)
 	if err != nil {
@@ -907,11 +1245,20 @@ func (s *Server) mergeWorktree(ctx context.Context, ref string) (MergeResponse, 
 	for _, p := range extractStringList(res, "conflicts") {
 		conflictSet[p] = struct{}{}
 	}
-	if parentDir != "" {
-		unmerged := runGitOutput(ctx, parentDir, "--no-optional-locks", "diff", "--name-only", "--diff-filter=U")
+	parentWTs := parent.EffectiveWorktrees()
+	multiParent := len(parentWTs) > 1
+	for _, wt := range parentWTs {
+		if wt.MountDir == "" {
+			continue
+		}
+		unmerged := runGitOutput(ctx, wt.MountDir, "--no-optional-locks", "diff", "--name-only", "--diff-filter=U")
 		for _, line := range strings.Split(unmerged, "\n") {
 			if p := strings.TrimSpace(line); p != "" {
-				conflictSet[p] = struct{}{}
+				if multiParent && wt.RepoName != "" {
+					conflictSet[wt.RepoName+"/"+p] = struct{}{}
+				} else {
+					conflictSet[p] = struct{}{}
+				}
 			}
 		}
 	}
@@ -1004,9 +1351,13 @@ func (s *Server) unarchiveWorktree(ctx context.Context, ref string) (ActionNodeR
 	if err != nil {
 		return ActionNodeResponse{}, err
 	}
-	if mountDir, err := s.ensureMounted(ctx, updated); err == nil && mountDir != "" {
-		updated.MountDir = mountDir
-		updated, _ = s.Store.Upsert(updated)
+	if mt, err := s.ensureMounted(ctx, updated); err == nil {
+		s.mu.RLock()
+		cfg := s.Config
+		s.mu.RUnlock()
+		if applyMountedInfo(&updated, mt, cfg) {
+			updated, _ = s.Store.Upsert(updated)
+		}
 	}
 	return ActionNodeResponse{Node: s.buildNodeView(updated, false)}, nil
 }
@@ -1027,8 +1378,13 @@ func (s *Server) adoptThread(ctx context.Context, req AdoptRequest) (ActionNodeR
 	if len(wl.Worktrees) == 0 {
 		return ActionNodeResponse{}, fmt.Errorf("thread %q has no attached Delta worktrees", threadID)
 	}
-	wt := wl.Worktrees[0]
-	repoName := wt.Repository
+
+	s.mu.RLock()
+	cfg := s.Config
+	s.mu.RUnlock()
+
+	attached := buildAttachedFromList(wl.Worktrees, nil, cfg)
+	repoName := attached[0].RepoName
 	if repoName == "" {
 		repoName = "worktree"
 	}
@@ -1037,34 +1393,34 @@ func (s *Server) adoptThread(ctx context.Context, req AdoptRequest) (ActionNodeR
 		name = repoName + "-" + shortSuffix(threadID)
 	}
 
-	s.mu.RLock()
-	cfg := s.Config
-	s.mu.RUnlock()
-	presetName, _ := cfg.ResolvePreset("", req.Preset)
+	presetName, _ := cfg.ResolvePreset(attached[0].RepoPath, req.Preset)
 
 	nodeID := store.NewNodeID()
 	node := store.WorktreeNode{
 		ID:          nodeID,
 		Name:        name,
 		RepoName:    repoName,
+		RepoPath:    attached[0].RepoPath,
 		Tag:         strings.TrimSpace(req.Tag),
 		ThreadID:    threadID,
-		WorktreeRef: wt.Reference,
+		WorktreeRef: attached[0].WorktreeRef,
+		Worktrees:   attached,
 		OwnerID:     "delta-mux-" + nodeID,
 		TabName:     uniqueTabName(s.Store, repoName, name),
 		Preset:      presetName,
 		Source:      "local",
 		AutoMount:   true,
 	}
+	node.SyncPrimaryFromWorktrees()
 	node, err = s.Store.Upsert(node)
 	if err != nil {
 		return ActionNodeResponse{}, err
 	}
-	mountDir, err := s.ensureMounted(ctx, node)
+	mt, err := s.ensureMounted(ctx, node)
 	if err != nil {
 		return ActionNodeResponse{}, err
 	}
-	node.MountDir = mountDir
+	applyMountedInfo(&node, mt, cfg)
 	node, _ = s.Store.Upsert(node)
 
 	tabOpened := false
@@ -1082,12 +1438,37 @@ func (s *Server) adoptThread(ctx context.Context, req AdoptRequest) (ActionNodeR
 	}, nil
 }
 
-func (s *Server) ensureMounted(ctx context.Context, node store.WorktreeNode) (string, error) {
+func (s *Server) isMounted(nodeID string) bool {
+	s.mu.RLock()
+	_, ok := s.mounts[nodeID]
+	s.mu.RUnlock()
+	return ok
+}
+
+func (s *Server) isTabOpen(ctx context.Context, tabName string) bool {
+	if s.Mux == nil || tabName == "" {
+		return false
+	}
+	tabCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	tabs, err := s.Mux.ListTabs(tabCtx)
+	if err != nil {
+		return false
+	}
+	for _, t := range tabs {
+		if t == tabName {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) ensureMounted(ctx context.Context, node store.WorktreeNode) (delta.MountedThread, error) {
 	s.mu.RLock()
 	if mp, ok := s.mounts[node.ID]; ok {
-		dir := mp.PrimaryWorktreeDir()
+		info := mp.ReadyInfo()
 		s.mu.RUnlock()
-		return dir, nil
+		return info, nil
 	}
 	s.mu.RUnlock()
 
@@ -1100,7 +1481,7 @@ func (s *Server) ensureMounted(ctx context.Context, node store.WorktreeNode) (st
 		s.mu.Lock()
 		s.mountErrs[node.ID] = err.Error()
 		s.mu.Unlock()
-		return "", err
+		return delta.MountedThread{}, err
 	}
 
 	s.mu.Lock()
@@ -1120,7 +1501,7 @@ func (s *Server) ensureMounted(ctx context.Context, node store.WorktreeNode) (st
 		s.mu.Unlock()
 	}(node.ID, mp)
 
-	return mp.PrimaryWorktreeDir(), nil
+	return mp.ReadyInfo(), nil
 }
 
 func (s *Server) stopMount(nodeID string) {
@@ -1148,8 +1529,18 @@ func (s *Server) openNodeTab(ctx context.Context, node store.WorktreeNode, isFor
 		cmdStr = preset.ForkCommand
 	}
 
+	allDirs := node.AllMountDirs()
+	extraDirs := node.ExtraMountDirs()
+	repoNames := node.RepoNames()
+	addDirArgs := buildAddDirArgs(extraDirs)
+	cmdStr = InjectExtraDirArgs(cmdStr, extraDirs)
+
 	env := map[string]string{
 		"WT_DIR":                  node.MountDir,
+		"WT_DIRS":                 strings.Join(allDirs, ":"),
+		"WT_EXTRA_DIRS":           strings.Join(extraDirs, ":"),
+		"WT_REPOS":                strings.Join(repoNames, ","),
+		"WT_ADD_DIR_ARGS":         addDirArgs,
 		"WT_THREAD_ID":            node.ThreadID,
 		"WT_WORKTREE_REF":         node.WorktreeRef,
 		"WT_REPO":                 node.RepoName,
@@ -1167,13 +1558,26 @@ func (s *Server) openNodeTab(ctx context.Context, node store.WorktreeNode, isFor
 	if node.HandoffFile != "" {
 		env["WT_HANDOFF_FILE"] = node.HandoffFile
 	}
-	var setupCmd string
+	var setupParts []string
 	if rc, ok := cfg.RepoForPath(node.RepoPath); ok {
-		setupCmd = rc.SetupCommand
+		if sc := strings.TrimSpace(rc.SetupCommand); sc != "" {
+			setupParts = append(setupParts, sc)
+		}
 		for k, v := range rc.Env {
 			env[k] = v
 		}
 	}
+	for i, wt := range node.EffectiveWorktrees() {
+		if i == 0 || wt.RepoPath == "" || wt.MountDir == "" {
+			continue
+		}
+		if rc, ok := cfg.RepoForPath(wt.RepoPath); ok {
+			if sc := strings.TrimSpace(rc.SetupCommand); sc != "" {
+				setupParts = append(setupParts, fmt.Sprintf("(cd %s && %s)", shellSingleQuote(wt.MountDir), sc))
+			}
+		}
+	}
+	setupCmd := strings.Join(setupParts, "\n")
 	for k, v := range preset.Env {
 		env[k] = v
 	}
@@ -1206,6 +1610,7 @@ func (s *Server) buildNodeView(node store.WorktreeNode, tabOpen bool) NodeView {
 	s.mu.RLock()
 	mp := s.mounts[node.ID]
 	mountErr := s.mountErrs[node.ID]
+	cfg := s.Config
 	s.mu.RUnlock()
 
 	view := NodeView{
@@ -1216,9 +1621,7 @@ func (s *Server) buildNodeView(node store.WorktreeNode, tabOpen bool) NodeView {
 	}
 	if mp != nil {
 		view.MountPID = mp.PID()
-		if dir := mp.PrimaryWorktreeDir(); dir != "" {
-			view.Node.MountDir = dir
-		}
+		applyMountedInfo(&view.Node, mp.ReadyInfo(), cfg)
 	}
 	return view
 }
@@ -1525,19 +1928,26 @@ treeLoop:
 	nodeIDByThread := make(map[string]string, len(activeThreads))
 	syncedCount := 0
 	for _, t := range activeThreads {
-		mc := pickPrimaryCheckout(checkoutsByThread[t.ID], cfg)
-		repoName := filepath.Base(mc.Directory)
-		if repoName == "" || repoName == "." || repoName == "/" {
-			repoName = "worktree"
+		syncedWTs := buildAttachedFromCheckouts(checkoutsByThread[t.ID], cfg)
+		if len(syncedWTs) == 0 {
+			continue
 		}
-		repoPath := inferLocalRepoPath(mc.Directory)
+		primary := syncedWTs[0]
+		repoName := primary.RepoName
+		repoPath := primary.RepoPath
 		displayName := syncedThreadDisplayName(t, repoName)
 		createdAt := parseDeltaUTC(t.CreatedAtUTC)
 
 		if existing, ok := s.Store.Get(t.ID); ok {
 			changed := false
-			if existing.WorktreeRef == "" && mc.Reference != "" {
-				existing.WorktreeRef = mc.Reference
+			mergedWTs := mergeSyncedWorktrees(existing.EffectiveWorktrees(), syncedWTs, s.isMounted(existing.ID))
+			if !attachedWorktreesEqual(existing.Worktrees, mergedWTs) {
+				existing.Worktrees = mergedWTs
+				existing.SyncPrimaryFromWorktrees()
+				changed = true
+			}
+			if existing.WorktreeRef == "" && primary.WorktreeRef != "" {
+				existing.WorktreeRef = primary.WorktreeRef
 				changed = true
 			}
 			if existing.RepoPath == "" && repoPath != "" {
@@ -1579,7 +1989,8 @@ treeLoop:
 			RepoPath:    repoPath,
 			Tag:         tag,
 			ThreadID:    t.ID,
-			WorktreeRef: mc.Reference,
+			WorktreeRef: primary.WorktreeRef,
+			Worktrees:   syncedWTs,
 			OwnerID:     "delta-mux-" + nodeID,
 			TabName:     uniqueTabName(s.Store, repoName, displayName),
 			Preset:      presetName,
@@ -1588,6 +1999,7 @@ treeLoop:
 			Archived:    false,
 			CreatedAt:   createdAt,
 		}
+		node.SyncPrimaryFromWorktrees()
 		if saved, uErr := s.Store.Upsert(node); uErr == nil {
 			nodeIDByThread[t.ID] = saved.ID
 			syncedCount++
@@ -1691,4 +2103,481 @@ func parseDeltaUTC(raw string) time.Time {
 		}
 	}
 	return time.Now().UTC()
+}
+
+type worktreeRefPair struct {
+	repoName  string
+	childRef  string
+	parentRef string
+}
+
+func (s *Server) resolveAttachedWorktrees(ctx context.Context, node store.WorktreeNode) []store.AttachedWorktree {
+	attached := node.EffectiveWorktrees()
+	missingRef := len(attached) == 0
+	for _, wt := range attached {
+		if strings.TrimSpace(wt.WorktreeRef) == "" {
+			missingRef = true
+			break
+		}
+	}
+	if missingRef && s.Delta != nil && node.ThreadID != "" {
+		if wl, err := s.Delta.WorktreeList(ctx, node.ThreadID); err == nil && len(wl.Worktrees) > 0 {
+			s.mu.RLock()
+			cfg := s.Config
+			s.mu.RUnlock()
+			attached = buildAttachedFromList(wl.Worktrees, attached, cfg)
+		}
+	}
+	return attached
+}
+
+func (s *Server) matchParentChildWorktrees(ctx context.Context, child, parent store.WorktreeNode) []worktreeRefPair {
+	childWTs := s.resolveAttachedWorktrees(ctx, child)
+	parentWTs := s.resolveAttachedWorktrees(ctx, parent)
+	if len(childWTs) == 0 || len(parentWTs) == 0 {
+		cRef := s.resolveWorktreeRef(ctx, child)
+		pRef := s.resolveWorktreeRef(ctx, parent)
+		if cRef != "" && pRef != "" {
+			return []worktreeRefPair{{repoName: child.RepoName, childRef: cRef, parentRef: pRef}}
+		}
+		return nil
+	}
+
+	usedParent := make(map[int]bool, len(parentWTs))
+	pairs := make([]worktreeRefPair, 0, len(childWTs))
+	for _, cw := range childWTs {
+		if cw.WorktreeRef == "" {
+			continue
+		}
+		cBase := delta.WorktreeBaseID(cw.WorktreeRef)
+		matchedIdx := -1
+		// First pass: match by shared worktree base UUID.
+		if cBase != "" {
+			for j, pw := range parentWTs {
+				if usedParent[j] || pw.WorktreeRef == "" {
+					continue
+				}
+				if delta.WorktreeBaseID(pw.WorktreeRef) == cBase {
+					matchedIdx = j
+					break
+				}
+			}
+		}
+		// Second pass: match by repository name.
+		if matchedIdx < 0 && cw.RepoName != "" {
+			for j, pw := range parentWTs {
+				if usedParent[j] || pw.WorktreeRef == "" {
+					continue
+				}
+				if strings.EqualFold(pw.RepoName, cw.RepoName) {
+					matchedIdx = j
+					break
+				}
+			}
+		}
+		if matchedIdx >= 0 {
+			usedParent[matchedIdx] = true
+			rName := cw.RepoName
+			if rName == "" {
+				rName = parentWTs[matchedIdx].RepoName
+			}
+			pairs = append(pairs, worktreeRefPair{
+				repoName:  rName,
+				childRef:  cw.WorktreeRef,
+				parentRef: parentWTs[matchedIdx].WorktreeRef,
+			})
+		}
+	}
+	return pairs
+}
+
+func findConfiguredRepoPathByName(cfg config.Config, name string) string {
+	if name == "" {
+		return ""
+	}
+	for _, r := range cfg.Repos {
+		if strings.EqualFold(r.Name, name) && strings.TrimSpace(r.Path) != "" {
+			return filepath.Clean(config.ExpandHome(r.Path))
+		}
+	}
+	return ""
+}
+
+func buildAttachedFromList(list []delta.WorktreeListEntry, existing []store.AttachedWorktree, cfg config.Config) []store.AttachedWorktree {
+	out := make([]store.AttachedWorktree, 0, len(list))
+	seen := make(map[string]bool, len(list))
+	for _, wt := range list {
+		ref := strings.TrimSpace(wt.Reference)
+		base := delta.WorktreeBaseID(ref)
+		key := base
+		if key == "" {
+			key = strings.ToLower(strings.TrimSpace(wt.Repository))
+		}
+		if key != "" && seen[key] {
+			continue
+		}
+		if key != "" {
+			seen[key] = true
+		}
+		repoName := strings.TrimSpace(wt.Repository)
+		var repoPath, mountDir string
+		for _, ex := range existing {
+			if (base != "" && delta.WorktreeBaseID(ex.WorktreeRef) == base) ||
+				(repoName != "" && strings.EqualFold(ex.RepoName, repoName)) {
+				if repoPath == "" {
+					repoPath = ex.RepoPath
+				}
+				if mountDir == "" {
+					mountDir = ex.MountDir
+				}
+				if repoName == "" {
+					repoName = ex.RepoName
+				}
+				break
+			}
+		}
+		if repoPath == "" {
+			for _, d := range wt.Directories {
+				if inferred := inferLocalRepoPath(d.Directory); inferred != "" {
+					repoPath = inferred
+					break
+				}
+			}
+		}
+		if repoPath == "" {
+			repoPath = findConfiguredRepoPathByName(cfg, repoName)
+		}
+		if repoName == "" {
+			repoName = "worktree"
+		}
+		out = append(out, store.AttachedWorktree{
+			RepoName:    repoName,
+			RepoPath:    repoPath,
+			WorktreeRef: ref,
+			MountDir:    mountDir,
+		})
+	}
+	return reorderPrimaryFirst(out, existing)
+}
+
+func buildAttachedFromCheckouts(mcs []delta.ManagedCheckout, cfg config.Config) []store.AttachedWorktree {
+	if len(mcs) == 0 {
+		return nil
+	}
+	primaryMC := pickPrimaryCheckout(mcs, cfg)
+	ordered := make([]delta.ManagedCheckout, 0, len(mcs))
+	ordered = append(ordered, primaryMC)
+	for _, mc := range mcs {
+		if mc.Reference == primaryMC.Reference && mc.Directory == primaryMC.Directory {
+			continue
+		}
+		ordered = append(ordered, mc)
+	}
+
+	out := make([]store.AttachedWorktree, 0, len(ordered))
+	seen := make(map[string]bool, len(ordered))
+	for _, mc := range ordered {
+		ref := strings.TrimSpace(mc.Reference)
+		base := delta.WorktreeBaseID(ref)
+		repoName := filepath.Base(mc.Directory)
+		if repoName == "" || repoName == "." || repoName == "/" {
+			repoName = "worktree"
+		}
+		key := base
+		if key == "" {
+			key = strings.ToLower(repoName)
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		repoPath := inferLocalRepoPath(mc.Directory)
+		if repoPath == "" {
+			repoPath = findConfiguredRepoPathByName(cfg, repoName)
+		}
+		out = append(out, store.AttachedWorktree{
+			RepoName:    repoName,
+			RepoPath:    repoPath,
+			WorktreeRef: ref,
+		})
+	}
+	return out
+}
+
+func mergeMountedWorktrees(existing []store.AttachedWorktree, mt delta.MountedThread, cfg config.Config) []store.AttachedWorktree {
+	if len(mt.Worktrees) == 0 {
+		out := make([]store.AttachedWorktree, len(existing))
+		copy(out, existing)
+		if mt.Directory != "" {
+			if len(out) == 0 {
+				out = append(out, store.AttachedWorktree{
+					RepoName: filepath.Base(mt.Directory),
+					MountDir: mt.Directory,
+				})
+			} else if out[0].MountDir == "" {
+				out[0].MountDir = mt.Directory
+			}
+		}
+		return out
+	}
+
+	out := make([]store.AttachedWorktree, 0, len(mt.Worktrees))
+	for _, mw := range mt.Worktrees {
+		ref := strings.TrimSpace(mw.Reference)
+		base := delta.WorktreeBaseID(ref)
+		dir := strings.TrimSpace(mw.Directory)
+		name := strings.TrimSpace(mw.Name)
+		if name == "" && dir != "" {
+			name = filepath.Base(dir)
+		}
+		var repoPath string
+		for _, ex := range existing {
+			if (base != "" && delta.WorktreeBaseID(ex.WorktreeRef) == base) ||
+				(name != "" && strings.EqualFold(ex.RepoName, name)) {
+				repoPath = ex.RepoPath
+				if ex.WorktreeRef != "" && (ref == "" || base == "" || delta.WorktreeBaseID(ex.WorktreeRef) == base) {
+					ref = ex.WorktreeRef
+				}
+				if name == "" {
+					name = ex.RepoName
+				}
+				break
+			}
+		}
+		if repoPath == "" && dir != "" {
+			repoPath = inferLocalRepoPath(dir)
+		}
+		if repoPath == "" {
+			repoPath = findConfiguredRepoPathByName(cfg, name)
+		}
+		if name == "" {
+			name = "worktree"
+		}
+		out = append(out, store.AttachedWorktree{
+			RepoName:    name,
+			RepoPath:    repoPath,
+			WorktreeRef: ref,
+			MountDir:    dir,
+		})
+	}
+	return reorderPrimaryFirst(out, existing)
+}
+
+func mergeSyncedWorktrees(existing []store.AttachedWorktree, synced []store.AttachedWorktree, isMounted bool) []store.AttachedWorktree {
+	if len(synced) == 0 {
+		return existing
+	}
+	out := make([]store.AttachedWorktree, 0, len(synced))
+	for _, sw := range synced {
+		sBase := delta.WorktreeBaseID(sw.WorktreeRef)
+		entry := sw
+		for _, ex := range existing {
+			if (sBase != "" && delta.WorktreeBaseID(ex.WorktreeRef) == sBase) ||
+				(sw.RepoName != "" && strings.EqualFold(ex.RepoName, sw.RepoName)) {
+				if entry.RepoPath == "" {
+					entry.RepoPath = ex.RepoPath
+				}
+				if isMounted && ex.MountDir != "" {
+					entry.MountDir = ex.MountDir
+				}
+				break
+			}
+		}
+		out = append(out, entry)
+	}
+	return reorderPrimaryFirst(out, existing)
+}
+
+func reorderPrimaryFirst(list []store.AttachedWorktree, existing []store.AttachedWorktree) []store.AttachedWorktree {
+	if len(list) <= 1 || len(existing) == 0 {
+		return list
+	}
+	primary := existing[0]
+	pBase := delta.WorktreeBaseID(primary.WorktreeRef)
+	matchIdx := -1
+	for i, wt := range list {
+		if pBase != "" && delta.WorktreeBaseID(wt.WorktreeRef) == pBase {
+			matchIdx = i
+			break
+		}
+	}
+	if matchIdx < 0 && primary.RepoName != "" {
+		for i, wt := range list {
+			if strings.EqualFold(wt.RepoName, primary.RepoName) {
+				matchIdx = i
+				break
+			}
+		}
+	}
+	if matchIdx > 0 {
+		picked := list[matchIdx]
+		copy(list[1:matchIdx+1], list[0:matchIdx])
+		list[0] = picked
+	}
+	return list
+}
+
+func applyMountedInfo(node *store.WorktreeNode, mt delta.MountedThread, cfg config.Config) bool {
+	if node == nil {
+		return false
+	}
+	merged := mergeMountedWorktrees(node.EffectiveWorktrees(), mt, cfg)
+	if len(merged) == 0 {
+		if dir := mt.PrimaryWorktreeDir(); dir != "" && dir != node.MountDir {
+			node.MountDir = dir
+			return true
+		}
+		return false
+	}
+	prev := node.Worktrees
+	prevDir := node.MountDir
+	prevRef := node.WorktreeRef
+	node.Worktrees = merged
+	node.SyncPrimaryFromWorktrees()
+	return !attachedWorktreesEqual(prev, node.Worktrees) || prevDir != node.MountDir || prevRef != node.WorktreeRef
+}
+
+func attachedWorktreesEqual(a, b []store.AttachedWorktree) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func inspectMultiRepoGitSummary(ctx context.Context, attached []store.AttachedWorktree) (GitSummary, []RepoGitSummary) {
+	if len(attached) == 0 {
+		return GitSummary{}, nil
+	}
+	perRepo := make([]RepoGitSummary, 0, len(attached))
+	var agg GitSummary
+	multi := len(attached) > 1
+	for i, wt := range attached {
+		if wt.MountDir == "" {
+			continue
+		}
+		gs := inspectGitSummary(ctx, wt.MountDir)
+		perRepo = append(perRepo, RepoGitSummary{
+			RepoName: wt.RepoName,
+			MountDir: wt.MountDir,
+			Git:      gs,
+		})
+		if i == 0 || agg.Branch == "" {
+			agg.Branch = gs.Branch
+		}
+		if gs.Dirty {
+			agg.Dirty = true
+			agg.ChangedCount += gs.ChangedCount
+			for _, f := range gs.ChangedFiles {
+				if len(agg.ChangedFiles) >= 30 {
+					break
+				}
+				if multi && wt.RepoName != "" {
+					agg.ChangedFiles = append(agg.ChangedFiles, fmt.Sprintf("[%s] %s", wt.RepoName, f))
+				} else {
+					agg.ChangedFiles = append(agg.ChangedFiles, f)
+				}
+			}
+		}
+	}
+	return agg, perRepo
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func buildAddDirArgs(extraDirs []string) string {
+	if len(extraDirs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(extraDirs))
+	for _, dir := range extraDirs {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		parts = append(parts, "--add-dir "+shellSingleQuote(dir))
+	}
+	return strings.Join(parts, " ")
+}
+
+// InjectExtraDirArgs injects `--add-dir <dir>` arguments into `agy` and `claude` startup commands
+// when a worktree has extra attached repositories mounted. Commands that already specify `--add-dir`
+// or reference $WT_ADD_DIR_ARGS / $WT_EXTRA_DIRS / $WT_DIRS are left untouched.
+func InjectExtraDirArgs(cmdStr string, extraDirs []string) string {
+	trimmed := strings.TrimSpace(cmdStr)
+	if trimmed == "" || len(extraDirs) == 0 {
+		return cmdStr
+	}
+	if strings.Contains(trimmed, "--add-dir") ||
+		strings.Contains(trimmed, "WT_ADD_DIR_ARGS") ||
+		strings.Contains(trimmed, "WT_EXTRA_DIRS") ||
+		strings.Contains(trimmed, "WT_DIRS") {
+		return cmdStr
+	}
+
+	addArgs := buildAddDirArgs(extraDirs)
+	if addArgs == "" {
+		return cmdStr
+	}
+
+	// Scan optional leading KEY=VAL env prefixes to find the command binary token.
+	idx := 0
+	n := len(trimmed)
+	for idx < n {
+		for idx < n && (trimmed[idx] == ' ' || trimmed[idx] == '\t') {
+			idx++
+		}
+		start := idx
+		for idx < n && trimmed[idx] != ' ' && trimmed[idx] != '\t' {
+			idx++
+		}
+		tok := trimmed[start:idx]
+		if tok == "" {
+			return cmdStr
+		}
+		if eq := strings.IndexByte(tok, '='); eq > 0 && isShellIdent(tok[:eq]) {
+			continue
+		}
+		// tok is the binary token.
+		base := filepath.Base(tok)
+		if base != "agy" && base != "claude" {
+			return cmdStr
+		}
+		prefix := trimmed[:idx]
+		rest := strings.TrimSpace(trimmed[idx:])
+		if rest == "" {
+			return prefix + " " + addArgs
+		}
+		// Claude's `--add-dir <directories...>` is variadic; insert `--` before a positional prompt
+		// so Commander does not treat the prompt string as an additional directory.
+		if base == "claude" && !strings.HasPrefix(rest, "-") {
+			return prefix + " " + addArgs + " -- " + rest
+		}
+		return prefix + " " + addArgs + " " + rest
+	}
+	return cmdStr
+}
+
+func isShellIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
 }

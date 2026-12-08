@@ -186,7 +186,7 @@ toggle_tui = ["Alt t"]
 		t.Fatalf("unexpected help bindings: %+v", cfg.Keybindings.Help)
 	}
 	// Unspecified bindings fall back to defaults.
-	if !MatchKey(" ", cfg.Keybindings.ToggleGroup) || !MatchKey("n", cfg.Keybindings.New) || !MatchKey("H", cfg.Keybindings.ShowArchived) {
+	if !MatchKey(" ", cfg.Keybindings.ToggleGroup) || !MatchKey("n", cfg.Keybindings.New) || !MatchKey("H", cfg.Keybindings.ShowArchived) || !MatchKey("P", cfg.Keybindings.Projects) {
 		t.Fatalf("expected default bindings preserved: %+v", cfg.Keybindings)
 	}
 	if MatchKey("h", cfg.Keybindings.ShowArchived) {

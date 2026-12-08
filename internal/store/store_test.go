@@ -77,3 +77,54 @@ func TestStoreCRUDAndPersistence(t *testing.T) {
 		t.Fatalf("expected 1 total child, got %d", len(kids))
 	}
 }
+
+func TestWorktreeNodeMultiRepoHelpers(t *testing.T) {
+	// Legacy single-repo node without Worktrees slice.
+	legacy := WorktreeNode{
+		RepoName:    "FastGPT",
+		RepoPath:    "/Volumes/Code/FastGPT",
+		WorktreeRef: "uuid-1#t=1.1",
+		MountDir:    "/tmp/m1/FastGPT",
+	}
+	if wts := legacy.EffectiveWorktrees(); len(wts) != 1 || wts[0].RepoName != "FastGPT" || wts[0].MountDir != "/tmp/m1/FastGPT" {
+		t.Fatalf("unexpected legacy EffectiveWorktrees: %+v", wts)
+	}
+	if legacy.RepoSummary() != "FastGPT" {
+		t.Fatalf("unexpected legacy RepoSummary: %q", legacy.RepoSummary())
+	}
+	if extras := legacy.ExtraMountDirs(); len(extras) != 0 {
+		t.Fatalf("expected no extra mount dirs for legacy node, got %+v", extras)
+	}
+
+	// Multi-repo node.
+	multi := WorktreeNode{
+		RepoName: "agy-delta",
+		RepoPath: "/Volumes/Code/agy-delta",
+		Worktrees: []AttachedWorktree{
+			{RepoName: "agy-delta", WorktreeRef: "uuid-a#t=1.1", MountDir: "/tmp/a/agy-delta"},
+			{RepoName: "delta-mux", RepoPath: "/Volumes/Code/delta-mux", WorktreeRef: "uuid-b#t=1.2", MountDir: "/tmp/b/delta-mux"},
+			{RepoName: "FastGPT", RepoPath: "/Volumes/Code/FastGPT", WorktreeRef: "uuid-c#t=1.3", MountDir: "/tmp/c/FastGPT"},
+		},
+	}
+	multi.SyncPrimaryFromWorktrees()
+	if multi.WorktreeRef != "uuid-a#t=1.1" || multi.MountDir != "/tmp/a/agy-delta" || multi.Worktrees[0].RepoPath != "/Volumes/Code/agy-delta" {
+		t.Fatalf("SyncPrimaryFromWorktrees failed: %+v", multi)
+	}
+	if got := multi.RepoSummary(); got != "agy-delta + delta-mux +1" {
+		t.Fatalf("RepoSummary = %q, want %q", got, "agy-delta + delta-mux +1")
+	}
+	if dirs := multi.AllMountDirs(); len(dirs) != 3 || dirs[0] != "/tmp/a/agy-delta" || dirs[1] != "/tmp/b/delta-mux" {
+		t.Fatalf("AllMountDirs = %+v", dirs)
+	}
+	if extras := multi.ExtraMountDirs(); len(extras) != 2 || extras[0] != "/tmp/b/delta-mux" || extras[1] != "/tmp/c/FastGPT" {
+		t.Fatalf("ExtraMountDirs = %+v", extras)
+	}
+
+	// Two-repo summary.
+	two := WorktreeNode{
+		Worktrees: multi.Worktrees[:2],
+	}
+	if got := two.RepoSummary(); got != "agy-delta + delta-mux" {
+		t.Fatalf("2-repo RepoSummary = %q", got)
+	}
+}

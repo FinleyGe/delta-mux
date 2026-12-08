@@ -14,28 +14,169 @@ import (
 	"time"
 )
 
+// AttachedWorktree describes one repository worktree attached to a WorktreeNode's Delta thread.
+type AttachedWorktree struct {
+	RepoName    string `json:"repo_name"`
+	RepoPath    string `json:"repo_path,omitempty"`
+	WorktreeRef string `json:"worktree_ref"`
+	MountDir    string `json:"mount_dir,omitempty"`
+}
+
 // WorktreeNode represents one sidebar item in delta-mux.
-// Every item maps 1:1 to a Delta thread and its isolated Delta worktree timeline.
+// Every item maps 1:1 to a Delta thread and one or more isolated Delta worktree timelines.
+// RepoName/RepoPath/WorktreeRef/MountDir mirror Worktrees[0] (the primary repository) for
+// backward compatibility with existing state.json files.
 type WorktreeNode struct {
-	ID          string    `json:"id"`
-	ParentID    string    `json:"parent_id,omitempty"`
-	Name        string    `json:"name"`
-	RepoName    string    `json:"repo_name"`
-	RepoPath    string    `json:"repo_path,omitempty"`
-	Tag         string    `json:"tag,omitempty"`
-	ThreadID    string    `json:"thread_id"`
-	WorktreeRef string    `json:"worktree_ref"`
-	OwnerID     string    `json:"owner_id"`
-	MountDir    string    `json:"mount_dir,omitempty"`
-	TabName     string    `json:"tab_name,omitempty"`
-	TabID       string    `json:"tab_id,omitempty"`
-	Preset      string    `json:"preset,omitempty"`
-	HandoffFile string    `json:"handoff_file,omitempty"`
-	Source      string    `json:"source,omitempty"`     // "local" (created/forked here) or "synced" (imported from Delta)
-	AutoMount   bool      `json:"auto_mount,omitempty"` // true for active delta-mux worktrees; false for lazy on-demand synced worktrees
-	Archived    bool      `json:"archived"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID          string             `json:"id"`
+	ParentID    string             `json:"parent_id,omitempty"`
+	Name        string             `json:"name"`
+	RepoName    string             `json:"repo_name"`
+	RepoPath    string             `json:"repo_path,omitempty"`
+	Tag         string             `json:"tag,omitempty"`
+	ThreadID    string             `json:"thread_id"`
+	WorktreeRef string             `json:"worktree_ref"`
+	OwnerID     string             `json:"owner_id"`
+	MountDir    string             `json:"mount_dir,omitempty"`
+	Worktrees   []AttachedWorktree `json:"worktrees,omitempty"`
+	TabName     string             `json:"tab_name,omitempty"`
+	TabID       string             `json:"tab_id,omitempty"`
+	Preset      string             `json:"preset,omitempty"`
+	HandoffFile string             `json:"handoff_file,omitempty"`
+	Source      string             `json:"source,omitempty"`     // "local" (created/forked here) or "synced" (imported from Delta)
+	AutoMount   bool               `json:"auto_mount,omitempty"` // true for active delta-mux worktrees; false for lazy on-demand synced worktrees
+	Archived    bool               `json:"archived"`
+	CreatedAt   time.Time          `json:"created_at"`
+	UpdatedAt   time.Time          `json:"updated_at"`
+}
+
+// EffectiveWorktrees returns all attached worktrees for this node.
+// When Worktrees is empty (legacy single-repo nodes), it synthesizes a 1-element slice
+// from RepoName/RepoPath/WorktreeRef/MountDir.
+func (n WorktreeNode) EffectiveWorktrees() []AttachedWorktree {
+	if len(n.Worktrees) > 0 {
+		out := make([]AttachedWorktree, len(n.Worktrees))
+		copy(out, n.Worktrees)
+		return out
+	}
+	if n.RepoName == "" && n.RepoPath == "" && n.WorktreeRef == "" && n.MountDir == "" {
+		return nil
+	}
+	return []AttachedWorktree{{
+		RepoName:    n.RepoName,
+		RepoPath:    n.RepoPath,
+		WorktreeRef: n.WorktreeRef,
+		MountDir:    n.MountDir,
+	}}
+}
+
+// SyncPrimaryFromWorktrees keeps the legacy primary repo fields aligned with Worktrees[0].
+func (n *WorktreeNode) SyncPrimaryFromWorktrees() {
+	if len(n.Worktrees) == 0 {
+		return
+	}
+	primary := n.Worktrees[0]
+	if primary.RepoPath == "" && n.RepoPath != "" && (primary.RepoName == "" || strings.EqualFold(primary.RepoName, n.RepoName)) {
+		primary.RepoPath = n.RepoPath
+		n.Worktrees[0].RepoPath = n.RepoPath
+	}
+	if primary.RepoName != "" {
+		n.RepoName = primary.RepoName
+	}
+	if primary.RepoPath != "" {
+		n.RepoPath = primary.RepoPath
+	}
+	if primary.WorktreeRef != "" {
+		n.WorktreeRef = primary.WorktreeRef
+	}
+	n.MountDir = primary.MountDir
+}
+
+// RepoNames returns deduplicated non-empty repository names attached to this node.
+func (n WorktreeNode) RepoNames() []string {
+	wts := n.EffectiveWorktrees()
+	seen := make(map[string]bool, len(wts))
+	out := make([]string, 0, len(wts))
+	for _, wt := range wts {
+		name := strings.TrimSpace(wt.RepoName)
+		if name == "" && wt.RepoPath != "" {
+			name = filepath.Base(wt.RepoPath)
+		}
+		if name == "" && wt.MountDir != "" {
+			name = filepath.Base(wt.MountDir)
+		}
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+// RepoSummary returns a compact display label like "agy-delta", "agy-delta + delta-mux",
+// or "repo1 + repo2 +1".
+func (n WorktreeNode) RepoSummary() string {
+	names := n.RepoNames()
+	switch len(names) {
+	case 0:
+		return n.RepoName
+	case 1:
+		return names[0]
+	case 2:
+		return names[0] + " + " + names[1]
+	default:
+		return fmt.Sprintf("%s + %s +%d", names[0], names[1], len(names)-2)
+	}
+}
+
+// AllMountDirs returns all deduplicated non-empty mounted checkout paths, primary first.
+func (n WorktreeNode) AllMountDirs() []string {
+	wts := n.EffectiveWorktrees()
+	seen := make(map[string]bool, len(wts)+1)
+	out := make([]string, 0, len(wts)+1)
+	add := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		cleaned := filepath.Clean(dir)
+		if seen[cleaned] {
+			return
+		}
+		seen[cleaned] = true
+		out = append(out, cleaned)
+	}
+	for _, wt := range wts {
+		add(wt.MountDir)
+	}
+	add(n.MountDir)
+	return out
+}
+
+// ExtraMountDirs returns all mounted checkout paths except the primary MountDir.
+func (n WorktreeNode) ExtraMountDirs() []string {
+	all := n.AllMountDirs()
+	if len(all) <= 1 {
+		return nil
+	}
+	primary := strings.TrimSpace(n.MountDir)
+	if primary != "" {
+		primary = filepath.Clean(primary)
+	} else {
+		primary = all[0]
+	}
+	out := make([]string, 0, len(all)-1)
+	for _, d := range all {
+		if d == primary {
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
 }
 
 type stateFile struct {

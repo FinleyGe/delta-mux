@@ -46,6 +46,9 @@ case "$1 $2" in
   "worktree attach")
     echo '{"operation":"attached"}'
     ;;
+  "worktree detach")
+    echo '{"operation":"detached"}'
+    ;;
   "worktree list")
     echo '{"operation":"listed","worktrees":[{"reference":"wt-uuid#t=1.200","repository":"FastGPT","timeline":"1.200","directories":[]}],"managed_checkouts":[]}'
     ;;
@@ -134,6 +137,16 @@ func TestClientCommandsAndEnvCleaning(t *testing.T) {
 
 	if err := c.Open(ctx, "th_root_1"); err != nil {
 		t.Fatalf("Open failed: %v", err)
+	}
+
+	if _, err := c.WorktreeDetach(ctx, "wt-uuid#t=1.100", "th_root_1"); err != nil {
+		t.Fatalf("WorktreeDetach failed: %v", err)
+	}
+	if got := WorktreeBaseID("wt-uuid#t=1.100"); got != "wt-uuid" {
+		t.Fatalf("WorktreeBaseID = %q, want wt-uuid", got)
+	}
+	if got := WorktreeBaseID("wt-uuid"); got != "wt-uuid" {
+		t.Fatalf("WorktreeBaseID bare = %q, want wt-uuid", got)
 	}
 
 	// Verify exact invocations and stripped DELTA_CURRENT_THREAD_ID.

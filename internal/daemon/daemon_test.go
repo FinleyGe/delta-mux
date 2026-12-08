@@ -486,3 +486,246 @@ esac
 		t.Fatalf("daemon exited with error: %v", err)
 	}
 }
+
+func TestInjectExtraDirArgs(t *testing.T) {
+	extra := []string{
+		"/Users/finleyge/Library/Application Support/delta/worktrees/abc/delta-mux",
+		"/Volumes/Code/FastGPT",
+	}
+	wantAgy := `agy --add-dir '/Users/finleyge/Library/Application Support/delta/worktrees/abc/delta-mux' --add-dir '/Volumes/Code/FastGPT'`
+	if got := InjectExtraDirArgs("agy", extra); got != wantAgy {
+		t.Fatalf("agy bare:\n got: %s\nwant: %s", got, wantAgy)
+	}
+	wantAgyFork := `agy --add-dir '/Users/finleyge/Library/Application Support/delta/worktrees/abc/delta-mux' --add-dir '/Volumes/Code/FastGPT' -i "Please read $WT_HANDOFF_FILE"`
+	if got := InjectExtraDirArgs(`agy -i "Please read $WT_HANDOFF_FILE"`, extra); got != wantAgyFork {
+		t.Fatalf("agy fork:\n got: %s\nwant: %s", got, wantAgyFork)
+	}
+	wantClaude := `claude --add-dir '/Users/finleyge/Library/Application Support/delta/worktrees/abc/delta-mux' --add-dir '/Volumes/Code/FastGPT'`
+	if got := InjectExtraDirArgs("claude", extra); got != wantClaude {
+		t.Fatalf("claude bare:\n got: %s\nwant: %s", got, wantClaude)
+	}
+	wantClaudeFork := `claude --add-dir '/Users/finleyge/Library/Application Support/delta/worktrees/abc/delta-mux' --add-dir '/Volumes/Code/FastGPT' -- "Read $WT_HANDOFF_FILE"`
+	if got := InjectExtraDirArgs(`claude "Read $WT_HANDOFF_FILE"`, extra); got != wantClaudeFork {
+		t.Fatalf("claude fork:\n got: %s\nwant: %s", got, wantClaudeFork)
+	}
+	wantClaudeFlag := `claude --add-dir '/Users/finleyge/Library/Application Support/delta/worktrees/abc/delta-mux' --add-dir '/Volumes/Code/FastGPT' -p "hi"`
+	if got := InjectExtraDirArgs(`claude -p "hi"`, extra); got != wantClaudeFlag {
+		t.Fatalf("claude flag:\n got: %s\nwant: %s", got, wantClaudeFlag)
+	}
+	wantEnvPrefix := `FOO=1 agy --add-dir '/Volumes/Code/FastGPT' --model pro`
+	if got := InjectExtraDirArgs(`FOO=1 agy --model pro`, []string{"/Volumes/Code/FastGPT"}); got != wantEnvPrefix {
+		t.Fatalf("env prefix:\n got: %s\nwant: %s", got, wantEnvPrefix)
+	}
+	// Already specifying --add-dir or $WT_ADD_DIR_ARGS is preserved untouched.
+	if got := InjectExtraDirArgs(`agy $WT_ADD_DIR_ARGS`, extra); got != `agy $WT_ADD_DIR_ARGS` {
+		t.Fatalf("explicit var modified: %s", got)
+	}
+	if got := InjectExtraDirArgs(`agy --add-dir /custom`, extra); got != `agy --add-dir /custom` {
+		t.Fatalf("explicit --add-dir modified: %s", got)
+	}
+	// Non agy/claude binaries and empty extra dirs stay untouched.
+	if got := InjectExtraDirArgs(`vim .`, extra); got != `vim .` {
+		t.Fatalf("non-agent modified: %s", got)
+	}
+	if got := InjectExtraDirArgs(`agy`, nil); got != `agy` {
+		t.Fatalf("nil extra modified: %s", got)
+	}
+}
+
+func TestDaemonMultiProjectLifecycle(t *testing.T) {
+	t.Setenv("DELTA_MUX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	dataDir := t.TempDir()
+	mountRoot := filepath.Join(t.TempDir(), "Application Support", "delta-mnt")
+	repo1Dir := filepath.Join(t.TempDir(), "agy-delta")
+	repo2Dir := filepath.Join(t.TempDir(), "delta-mux")
+	repo3Dir := filepath.Join(t.TempDir(), "FastGPT")
+	for _, d := range []string{repo1Dir, repo2Dir, repo3Dir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("git", "init", d).CombinedOutput(); err != nil {
+			t.Fatalf("git init %s failed: %v: %s", d, err, string(out))
+		}
+	}
+	mnt1 := filepath.Join(mountRoot, "agy-delta")
+	mnt2 := filepath.Join(mountRoot, "delta-mux")
+	mnt3 := filepath.Join(mountRoot, "FastGPT")
+	for _, d := range []string{mnt1, mnt2, mnt3} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stateFile := filepath.Join(t.TempDir(), "attached.txt")
+	bin := filepath.Join(t.TempDir(), "delta")
+	script := `#!/bin/sh
+set -eu
+STATE_FILE="` + stateFile + `"
+if [ "$1" = "--json" ]; then shift; fi
+case "$1 $2" in
+  "org list")
+    printf '%s\n' '{"operation":"listed","organizations":[{"id":"org_test","name":"Test","current":true}]}'
+    ;;
+  "worktree create")
+    REPO_BASE=$(basename "$3")
+    case "$REPO_BASE" in
+      agy-delta) echo '{"operation":"created","reference":"uuid-1#t=1.1"}' ;;
+      delta-mux) echo '{"operation":"created","reference":"uuid-2#t=1.2"}' ;;
+      FastGPT)   echo '{"operation":"created","reference":"uuid-3#t=1.3"}' ;;
+      *)         echo '{"operation":"created","reference":"uuid-x#t=1.9"}' ;;
+    esac
+    ;;
+  "worktree attach")
+    REF="$3"
+    echo "$REF" >> "$STATE_FILE"
+    echo '{"operation":"attached"}'
+    ;;
+  "worktree detach")
+    REF="$3"
+    if [ -f "$STATE_FILE" ]; then
+      grep -v -F "$REF" "$STATE_FILE" > "${STATE_FILE}.tmp" || true
+      mv "${STATE_FILE}.tmp" "$STATE_FILE"
+    fi
+    echo '{"operation":"detached"}'
+    ;;
+  "thread create")
+    echo '{"operation":"created","thread_id":"th_multi"}'
+    ;;
+  "thread list")
+    echo '[]'
+    ;;
+  "worktree list")
+    echo '{"operation":"listed","worktrees":[],"managed_checkouts":[]}'
+    ;;
+  "thread mount")
+    THREAD="$3"
+    OWNER="$5"
+    trap 'exit 0' TERM INT
+    WTS=""
+    add_wt() {
+      if [ -n "$WTS" ]; then WTS="${WTS},"; fi
+      WTS="${WTS}$1"
+    }
+    if [ -f "$STATE_FILE" ]; then
+      if grep -q "uuid-1" "$STATE_FILE"; then add_wt '{"reference":"uuid-1#t=1.1","name":"agy-delta","directory":"` + mnt1 + `","state":"active"}'; fi
+      if grep -q "uuid-2" "$STATE_FILE"; then add_wt '{"reference":"uuid-2#t=1.2","name":"delta-mux","directory":"` + mnt2 + `","state":"active"}'; fi
+      if grep -q "uuid-3" "$STATE_FILE"; then add_wt '{"reference":"uuid-3#t=1.3","name":"FastGPT","directory":"` + mnt3 + `","state":"active"}'; fi
+    fi
+    printf '{"operation":"mounted","thread_id":"%s","owner":"%s","directory":"%s","worktrees":[%s]}\n' "$THREAD" "$OWNER" "` + mountRoot + `" "$WTS"
+    while true; do sleep 1; done
+    ;;
+  *)
+    echo '{"error":{"code":"unknown","message":"unexpected: '"$*"'"}}'
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dc, err := delta.NewClient(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fm := newFakeMux()
+	srv := NewServer("test", st, config.DefaultConfig(), dc, fm)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+
+	client := NewIPCClient(store.SocketPath(dataDir))
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if hr, ok := client.Health(ctx); ok && hr.APIVersion == DaemonAPIVersion {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	// 1. Create multi-repo worktree with 2 repos (path contains spaces in mountRoot).
+	var created ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees", CreateWorktreeRequest{
+		RepoPath:   repo1Dir,
+		ExtraRepos: []string{repo2Dir},
+		Name:       "Multi Project",
+		Preset:     "agy",
+		OpenTab:    true,
+	}, &created); err != nil {
+		t.Fatalf("create multi-repo failed: %v", err)
+	}
+	if len(created.Node.Node.Worktrees) != 2 {
+		t.Fatalf("expected 2 attached worktrees, got %+v", created.Node.Node.Worktrees)
+	}
+	if created.Node.Node.RepoSummary() != "agy-delta + delta-mux" {
+		t.Fatalf("unexpected RepoSummary: %q", created.Node.Node.RepoSummary())
+	}
+	spec := fm.lastTabSpec()
+	wantCmd := "agy --add-dir '" + mnt2 + "'"
+	if spec.Command != wantCmd {
+		t.Fatalf("tab command = %q, want %q", spec.Command, wantCmd)
+	}
+	if spec.Env["WT_REPOS"] != "agy-delta,delta-mux" {
+		t.Fatalf("WT_REPOS = %q, want agy-delta,delta-mux", spec.Env["WT_REPOS"])
+	}
+	if spec.Env["WT_DIRS"] != mnt1+":"+mnt2 {
+		t.Fatalf("WT_DIRS = %q, want %q", spec.Env["WT_DIRS"], mnt1+":"+mnt2)
+	}
+
+	// 2. Attach a 3rd repo dynamically -> remounts and surfaces notice since tab is open.
+	var attached ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees/"+created.Node.Node.ID+"/attach", AttachRepoRequest{
+		RepoPath: repo3Dir,
+	}, &attached); err != nil {
+		t.Fatalf("attach 3rd repo failed: %v", err)
+	}
+	if len(attached.Node.Node.Worktrees) != 3 {
+		t.Fatalf("expected 3 attached worktrees, got %+v", attached.Node.Node.Worktrees)
+	}
+	if !strings.Contains(attached.Notice, "--add-dir") {
+		t.Fatalf("expected tab restart notice on attach while tab open, got %q", attached.Notice)
+	}
+
+	// 3. Duplicate attach must fail cleanly.
+	if err := client.PostJSON(ctx, "/api/worktrees/"+created.Node.Node.ID+"/attach", AttachRepoRequest{
+		RepoPath: repo3Dir,
+	}, nil); err == nil {
+		t.Fatal("expected duplicate attach to fail")
+	}
+
+	// 4. Detach 2 repos leaving 1, then verify detaching the sole remaining repo is rejected.
+	var det1 ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees/"+created.Node.Node.ID+"/detach", DetachRepoRequest{
+		RepoName: "FastGPT",
+	}, &det1); err != nil {
+		t.Fatalf("detach FastGPT failed: %v", err)
+	}
+	if len(det1.Node.Node.Worktrees) != 2 {
+		t.Fatalf("expected 2 worktrees after detach, got %+v", det1.Node.Node.Worktrees)
+	}
+	var det2 ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees/"+created.Node.Node.ID+"/detach", DetachRepoRequest{
+		RepoName: "delta-mux",
+	}, &det2); err != nil {
+		t.Fatalf("detach delta-mux failed: %v", err)
+	}
+	if len(det2.Node.Node.Worktrees) != 1 || det2.Node.Node.RepoName != "agy-delta" {
+		t.Fatalf("expected only agy-delta remaining, got %+v", det2.Node.Node)
+	}
+	if err := client.PostJSON(ctx, "/api/worktrees/"+created.Node.Node.ID+"/detach", DetachRepoRequest{
+		RepoName: "agy-delta",
+	}, nil); err == nil {
+		t.Fatal("expected detaching sole remaining repo to fail")
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("daemon exited with error: %v", err)
+	}
+}

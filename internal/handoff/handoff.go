@@ -35,14 +35,33 @@ func Generate(ctx context.Context, opts GenerateOptions) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Worktree Fork Handoff: %s\n\n", opts.Child.Name)
 	b.WriteString("## Worktree Metadata\n\n")
-	fmt.Fprintf(&b, "- **Repository**: `%s`\n", opts.Child.RepoName)
+	childWTs := opts.Child.EffectiveWorktrees()
+	if len(childWTs) > 1 {
+		fmt.Fprintf(&b, "- **Repositories (%d)**: `%s`\n", len(childWTs), opts.Child.RepoSummary())
+	} else {
+		fmt.Fprintf(&b, "- **Repository**: `%s`\n", opts.Child.RepoName)
+	}
 	fmt.Fprintf(&b, "- **Parent Worktree**: `%s` (`%s`)\n", opts.Parent.Name, opts.Parent.ThreadID)
 	fmt.Fprintf(&b, "- **Child Worktree**: `%s` (`%s`)\n", opts.Child.Name, opts.Child.ThreadID)
-	if opts.Child.WorktreeRef != "" {
-		fmt.Fprintf(&b, "- **Isolated Timeline Ref**: `%s`\n", opts.Child.WorktreeRef)
-	}
-	if opts.Child.MountDir != "" {
-		fmt.Fprintf(&b, "- **Mount Directory**: `%s`\n", opts.Child.MountDir)
+	if len(childWTs) > 1 {
+		b.WriteString("- **Attached Worktrees**:\n")
+		for _, wt := range childWTs {
+			line := fmt.Sprintf("  - `%s`", wt.RepoName)
+			if wt.WorktreeRef != "" {
+				line += fmt.Sprintf(" (ref `%s`)", wt.WorktreeRef)
+			}
+			if wt.MountDir != "" {
+				line += fmt.Sprintf(" → `%s`", wt.MountDir)
+			}
+			b.WriteString(line + "\n")
+		}
+	} else {
+		if opts.Child.WorktreeRef != "" {
+			fmt.Fprintf(&b, "- **Isolated Timeline Ref**: `%s`\n", opts.Child.WorktreeRef)
+		}
+		if opts.Child.MountDir != "" {
+			fmt.Fprintf(&b, "- **Mount Directory**: `%s`\n", opts.Child.MountDir)
+		}
 	}
 	fmt.Fprintf(&b, "- **Forked At**: %s\n\n", time.Now().UTC().Format(time.RFC3339))
 
@@ -52,17 +71,35 @@ func Generate(ctx context.Context, opts GenerateOptions) (string, error) {
 		b.WriteString("\n\n")
 	}
 
-	if opts.Parent.MountDir != "" {
-		if status, diffStat := gitContext(ctx, opts.Parent.MountDir); status != "" || diffStat != "" {
-			b.WriteString("## Parent Working Tree Snapshot\n\n")
-			if status != "" {
+	parentWTs := opts.Parent.EffectiveWorktrees()
+	type snapEntry struct {
+		repo     string
+		status   string
+		diffStat string
+	}
+	var snaps []snapEntry
+	for _, wt := range parentWTs {
+		if wt.MountDir == "" {
+			continue
+		}
+		if status, diffStat := gitContext(ctx, wt.MountDir); status != "" || diffStat != "" {
+			snaps = append(snaps, snapEntry{repo: wt.RepoName, status: status, diffStat: diffStat})
+		}
+	}
+	if len(snaps) > 0 {
+		b.WriteString("## Parent Working Tree Snapshot\n\n")
+		for _, sn := range snaps {
+			if len(parentWTs) > 1 && sn.repo != "" {
+				fmt.Fprintf(&b, "### %s\n\n", sn.repo)
+			}
+			if sn.status != "" {
 				b.WriteString("```text\n")
-				b.WriteString(status)
+				b.WriteString(sn.status)
 				b.WriteString("\n```\n\n")
 			}
-			if diffStat != "" {
+			if sn.diffStat != "" {
 				b.WriteString("```text\n")
-				b.WriteString(diffStat)
+				b.WriteString(sn.diffStat)
 				b.WriteString("\n```\n\n")
 			}
 		}

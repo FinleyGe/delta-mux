@@ -422,3 +422,96 @@ func TestCJKWidthAndHeightClamping(t *testing.T) {
 		t.Fatalf("expected header bar on line 0, got: %q", lines[0])
 	}
 }
+
+func TestMultiProjectUIAndModals(t *testing.T) {
+	repos := []daemon.RepoSuggestion{
+		{Name: "agy-delta", Path: "/Volumes/Code/agy-delta"},
+		{Name: "delta-mux", Path: "/Volumes/Code/delta-mux"},
+		{Name: "FastGPT", Path: "/Volumes/Code/FastGPT"},
+	}
+
+	// 1. Multi-repo selection in New Root Worktree modal.
+	nm := initNewModal(repos, []string{"agy", "claude", "shell"}, "agy")
+	// Move from Primary Repository (0) to Extra Projects (1), toggle first extra (delta-mux) with Space.
+	nm.update(tea.KeyMsg{Type: tea.KeyTab})
+	if nm.focus != 1 {
+		t.Fatalf("expected focus=1 (Extra Projects), got %d", nm.focus)
+	}
+	nm.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
+	extras := nm.selectedExtraRepos()
+	if len(extras) != 1 || extras[0] != "/Volumes/Code/delta-mux" {
+		t.Fatalf("expected delta-mux selected as extra repo, got %+v", extras)
+	}
+	// Cycling primary repo onto delta-mux must auto-remove it from selectedExtraRepos.
+	nm.update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	nm.update(tea.KeyMsg{Type: tea.KeyRight})
+	if got := nm.selectedExtraRepos(); len(got) != 0 {
+		t.Fatalf("expected primary repo removed from extras, got %+v", got)
+	}
+
+	// 2. Multi-repo node rendering, filtering by secondary repo, and Manage Projects modal.
+	multiNode := daemon.NodeView{
+		Node: store.WorktreeNode{
+			ID:        "wt_multi",
+			Name:      "Cross Repo Work",
+			RepoName:  "agy-delta",
+			RepoPath:  "/Volumes/Code/agy-delta",
+			Tag:       "Feat",
+			ThreadID:  "th_multi",
+			MountDir:  "/tmp/m1/agy-delta",
+			Preset:    "agy",
+			Worktrees: []store.AttachedWorktree{
+				{RepoName: "agy-delta", RepoPath: "/Volumes/Code/agy-delta", WorktreeRef: "u1#t=1.1", MountDir: "/tmp/m1/agy-delta"},
+				{RepoName: "delta-mux", RepoPath: "/Volumes/Code/delta-mux", WorktreeRef: "u2#t=1.2", MountDir: "/tmp/m2/delta-mux"},
+			},
+		},
+		Mounted: true,
+		RepoGit: []daemon.RepoGitSummary{
+			{RepoName: "agy-delta", MountDir: "/tmp/m1/agy-delta", Git: daemon.GitSummary{Branch: "main"}},
+			{RepoName: "delta-mux", MountDir: "/tmp/m2/delta-mux", Git: daemon.GitSummary{Branch: "feat/multi"}},
+		},
+	}
+
+	// Filter by secondary repo name "delta-mux" must match.
+	filtered := BuildTreeRows([]daemon.NodeView{multiNode}, GroupByTag, map[string]bool{}, "delta-mux", false)
+	if len(filtered) != 2 || filtered[1].View.Node.ID != "wt_multi" {
+		t.Fatalf("expected filter by secondary repo to match wt_multi, got %+v", filtered)
+	}
+
+	m := New(Options{})
+	m.width = 120
+	m.height = 36
+	updated, _ := m.Update(stateLoadedMsg{
+		state: daemon.StateSnapshot{
+			DefaultPreset: "agy",
+			Presets:       config.DefaultConfig().Presets,
+			PresetOrder:   []string{"agy", "claude", "shell"},
+			Repos:         repos,
+			Nodes:         []daemon.NodeView{multiNode},
+		},
+	})
+	m = updated.(Model)
+	v := m.View()
+	if !strings.Contains(v, "agy-delta + delta-mux") || !strings.Contains(v, "2 attached") {
+		t.Fatalf("expected multi-repo subtitle and detail list in view:\n%s", v)
+	}
+
+	// Press 'P' to open Manage Projects modal.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'P'}})
+	m = updated.(Model)
+	if m.modal != modalProjects {
+		t.Fatalf("expected modalProjects on 'P', got %v", m.modal)
+	}
+	vProj := m.View()
+	if !strings.Contains(vProj, "Manage Projects") || !strings.Contains(vProj, "FastGPT") {
+		t.Fatalf("expected Manage Projects modal with unattached FastGPT candidate:\n%s", vProj)
+	}
+
+	// Switching to Attached section (Tab) and pressing 'd' returns detach action for primary/selected entry.
+	m.projectsModal.update(tea.KeyMsg{Type: tea.KeyTab})
+	m.projectsModal.update(tea.KeyMsg{Type: tea.KeyDown})
+	act, _ := m.projectsModal.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	if act.kind != projectsActionDetach || act.repoName != "delta-mux" {
+		t.Fatalf("expected detach action for delta-mux, got %+v", act)
+	}
+}

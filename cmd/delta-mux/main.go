@@ -45,6 +45,10 @@ func run(args []string) error {
 		return cmdNew(args[1:])
 	case "fork":
 		return cmdFork(args[1:])
+	case "attach":
+		return cmdAttach(args[1:])
+	case "detach":
+		return cmdDetach(args[1:])
 	case "ls", "list":
 		return cmdList(args[1:])
 	case "diff":
@@ -86,9 +90,11 @@ Usage:
   delta-mux tui [--close-on-select] Open Bubbletea worktree manager TUI
   delta-mux daemon                 Run foreground worktree mount supervisor daemon
 
-Worktree commands (every item = 1 isolated Delta worktree):
-  delta-mux new [--repo <path>] [--name <name>] [--tag <tag>] [--preset <p>] [--rev <rev>] [--no-tab]
+Worktree commands (every item = 1 isolated Delta thread with 1+ attached repos):
+  delta-mux new [--repo <path>]... [--name <name>] [--tag <tag>] [--preset <p>] [--rev <rev>] [--no-tab]
   delta-mux fork <target> [--name <name>] [--tag <tag>] [--prompt <text>] [--preset <p>] [--no-tab]
+  delta-mux attach <target> [--repo <path>] [--rev <rev>]
+  delta-mux detach <target> <repo-name-or-ref>
   delta-mux ls [--all] [--json]
   delta-mux diff <target>
   delta-mux merge <target>
@@ -260,24 +266,37 @@ func cmdDaemon(args []string) error {
 	return srv.Serve(ctx)
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(v string) error {
+	if trimmed := strings.TrimSpace(v); trimmed != "" {
+		*s = append(*s, trimmed)
+	}
+	return nil
+}
+
 func cmdNew(args []string) error {
 	fs := flag.NewFlagSet("new", flag.ContinueOnError)
-	repo := fs.String("repo", "", "path to local git repository (defaults to current directory)")
+	var repos stringSliceFlag
+	fs.Var(&repos, "repo", "path to local git repository (repeatable; defaults to current directory)")
 	name := fs.String("name", "", "worktree name (optional, defaults to New Thread)")
 	tag := fs.String("tag", "", "optional tag/group (e.g. Feat, Perf)")
 	preset := fs.String("preset", "", "startup preset (e.g. agy, claude, shell)")
-	rev := fs.String("rev", "", "optional git revision (defaults to HEAD)")
+	rev := fs.String("rev", "", "optional git revision for primary repo (defaults to HEAD)")
 	noTab := fs.Bool("no-tab", false, "do not open a Zellij tab")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	repoPath := strings.TrimSpace(*repo)
-	if repoPath == "" {
+	if len(repos) == 0 {
 		cwd, err := os.Getwd()
 		if err != nil {
 			return err
 		}
-		repoPath = cwd
+		repos = append(repos, cwd)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -288,16 +307,95 @@ func cmdNew(args []string) error {
 	}
 	var resp daemon.ActionNodeResponse
 	if err := client.PostJSON(ctx, "/api/worktrees", daemon.CreateWorktreeRequest{
-		RepoPath: repoPath,
-		Name:     strings.TrimSpace(*name),
-		Tag:      strings.TrimSpace(*tag),
-		Revision: strings.TrimSpace(*rev),
-		Preset:   strings.TrimSpace(*preset),
-		OpenTab:  !*noTab,
+		RepoPath:   repos[0],
+		ExtraRepos: repos[1:],
+		Name:       strings.TrimSpace(*name),
+		Tag:        strings.TrimSpace(*tag),
+		Revision:   strings.TrimSpace(*rev),
+		Preset:     strings.TrimSpace(*preset),
+		OpenTab:    !*noTab,
 	}, &resp); err != nil {
 		return err
 	}
 	printNodeAction("Created", resp)
+	return nil
+}
+
+func cmdAttach(args []string) error {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return fmt.Errorf("usage: delta-mux attach <target> [--repo <path>] [--rev <rev>]")
+	}
+	target := args[0]
+	fs := flag.NewFlagSet("attach", flag.ContinueOnError)
+	repo := fs.String("repo", "", "path to local git repository to attach (defaults to current directory)")
+	rev := fs.String("rev", "", "optional git revision (defaults to HEAD)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	repoPath := strings.TrimSpace(*repo)
+	if repoPath == "" {
+		if fs.NArg() > 0 {
+			repoPath = strings.TrimSpace(fs.Arg(0))
+		} else {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			repoPath = cwd
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	client, _, err := ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+	var resp daemon.ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees/"+target+"/attach", daemon.AttachRepoRequest{
+		RepoPath: repoPath,
+		Revision: strings.TrimSpace(*rev),
+	}, &resp); err != nil {
+		return err
+	}
+	printNodeAction("Updated", resp)
+	return nil
+}
+
+func cmdDetach(args []string) error {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return fmt.Errorf("usage: delta-mux detach <target> <repo-name-or-ref>")
+	}
+	target := args[0]
+	fs := flag.NewFlagSet("detach", flag.ContinueOnError)
+	repo := fs.String("repo", "", "attached repository name or worktree ref to detach")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	spec := strings.TrimSpace(*repo)
+	if spec == "" && fs.NArg() > 0 {
+		spec = strings.TrimSpace(fs.Arg(0))
+	}
+	if spec == "" {
+		return fmt.Errorf("usage: delta-mux detach <target> <repo-name-or-ref>")
+	}
+
+	req := daemon.DetachRepoRequest{RepoName: spec}
+	if strings.Contains(spec, "#t=") || len(spec) >= 32 {
+		req = daemon.DetachRepoRequest{WorktreeRef: spec, RepoName: spec}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	client, _, err := ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+	var resp daemon.ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees/"+target+"/detach", req, &resp); err != nil {
+		return err
+	}
+	printNodeAction("Updated", resp)
 	return nil
 }
 
@@ -386,8 +484,8 @@ func cmdList(args []string) error {
 		if nv.Node.ParentID != "" {
 			prefix = "└─ "
 		}
-		fmt.Printf("%-12s %s%-26s %-16s %-10s %s\n",
-			nv.Node.ID, prefix, nv.Node.Name, nv.Node.RepoName, tag, status)
+		fmt.Printf("%-12s %s%-26s %-22s %-10s %s\n",
+			nv.Node.ID, prefix, nv.Node.Name, nv.Node.RepoSummary(), tag, status)
 	}
 	if count == 0 {
 		fmt.Println("No worktrees tracked yet. Run `delta-mux` or `delta-mux new --repo <path> --name <name>`.")
@@ -798,13 +896,30 @@ func cmdDoctor(args []string) error {
 func printNodeAction(verb string, resp daemon.ActionNodeResponse) {
 	n := resp.Node.Node
 	fmt.Printf("%s %q (%s)\n", verb, n.Name, n.ID)
-	fmt.Printf("  repo    : %s\n", n.RepoName)
-	fmt.Printf("  thread  : %s\n", n.ThreadID)
-	if n.WorktreeRef != "" {
-		fmt.Printf("  ref     : %s\n", n.WorktreeRef)
-	}
-	if n.MountDir != "" {
-		fmt.Printf("  mount   : %s\n", n.MountDir)
+	wts := n.EffectiveWorktrees()
+	if len(wts) > 1 {
+		fmt.Printf("  repos   : %s (%d)\n", n.RepoSummary(), len(wts))
+		fmt.Printf("  thread  : %s\n", n.ThreadID)
+		for i, wt := range wts {
+			role := ""
+			if i == 0 {
+				role = " [primary]"
+			}
+			loc := wt.MountDir
+			if loc == "" {
+				loc = wt.WorktreeRef
+			}
+			fmt.Printf("  project : %s%s -> %s\n", wt.RepoName, role, loc)
+		}
+	} else {
+		fmt.Printf("  repo    : %s\n", n.RepoName)
+		fmt.Printf("  thread  : %s\n", n.ThreadID)
+		if n.WorktreeRef != "" {
+			fmt.Printf("  ref     : %s\n", n.WorktreeRef)
+		}
+		if n.MountDir != "" {
+			fmt.Printf("  mount   : %s\n", n.MountDir)
+		}
 	}
 	if resp.Notice != "" {
 		fmt.Printf("  note    : %s\n", resp.Notice)

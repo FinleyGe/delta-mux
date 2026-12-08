@@ -8,7 +8,7 @@ import (
 
 // DaemonAPIVersion is bumped whenever daemon IPC routes or schemas change incompatibly.
 // Clients automatically replace stale daemons running an older API version.
-const DaemonAPIVersion = 7
+const DaemonAPIVersion = 8
 
 // HealthResponse is returned by GET /health.
 type HealthResponse struct {
@@ -27,6 +27,13 @@ type GitSummary struct {
 	ChangedFiles []string `json:"changed_files,omitempty"`
 }
 
+// RepoGitSummary pairs one attached repository's name/mount path with its git status.
+type RepoGitSummary struct {
+	RepoName string     `json:"repo_name"`
+	MountDir string     `json:"mount_dir,omitempty"`
+	Git      GitSummary `json:"git"`
+}
+
 // NodeView enriches a persisted store.WorktreeNode with live mount, mux, and git status.
 type NodeView struct {
 	Node       store.WorktreeNode `json:"node"`
@@ -35,6 +42,7 @@ type NodeView struct {
 	MountError string             `json:"mount_error,omitempty"`
 	TabOpen    bool               `json:"tab_open"`
 	Git        GitSummary         `json:"git"`
+	RepoGit    []RepoGitSummary   `json:"repo_git,omitempty"`
 }
 
 // RepoSuggestion represents a candidate local repository for creating a new worktree.
@@ -65,12 +73,25 @@ type StateSnapshot struct {
 
 // CreateWorktreeRequest configures POST /api/worktrees.
 type CreateWorktreeRequest struct {
+	RepoPath   string   `json:"repo_path"`
+	ExtraRepos []string `json:"extra_repos,omitempty"`
+	Name       string   `json:"name"`
+	Tag        string   `json:"tag,omitempty"`
+	Revision   string   `json:"revision,omitempty"`
+	Preset     string   `json:"preset,omitempty"`
+	OpenTab    bool     `json:"open_tab"`
+}
+
+// AttachRepoRequest configures POST /api/worktrees/{id}/attach.
+type AttachRepoRequest struct {
 	RepoPath string `json:"repo_path"`
-	Name     string `json:"name"`
-	Tag      string `json:"tag,omitempty"`
 	Revision string `json:"revision,omitempty"`
-	Preset   string `json:"preset,omitempty"`
-	OpenTab  bool   `json:"open_tab"`
+}
+
+// DetachRepoRequest configures POST /api/worktrees/{id}/detach.
+type DetachRepoRequest struct {
+	WorktreeRef string `json:"worktree_ref,omitempty"`
+	RepoName    string `json:"repo_name,omitempty"`
 }
 
 // ForkWorktreeRequest configures POST /api/worktrees/{id}/fork.

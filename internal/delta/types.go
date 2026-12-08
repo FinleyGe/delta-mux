@@ -248,6 +248,18 @@ func NormalizeOpenTarget(target string) string {
 	return "delta://thread/" + target
 }
 
+// WorktreeBaseID extracts the base worktree UUID from a reference that may carry a `#t=<timeline>` suffix.
+func WorktreeBaseID(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	if idx := strings.Index(ref, "#"); idx >= 0 {
+		return strings.TrimSpace(ref[:idx])
+	}
+	return ref
+}
+
 func extractEnvelopeError(raw []byte) *CommandError {
 	var env struct {
 		Error *CommandError `json:"error"`

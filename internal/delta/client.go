@@ -158,6 +158,15 @@ func (c *Client) WorktreeAttach(ctx context.Context, reference, threadID string)
 	return decodeGenericOrEmpty(out), nil
 }
 
+// WorktreeDetach runs `delta --json worktree detach <reference> --thread <threadID>`.
+func (c *Client) WorktreeDetach(ctx context.Context, reference, threadID string) (GenericResult, error) {
+	out, _, err := c.runJSON(ctx, "", "worktree", "detach", reference, "--thread", threadID)
+	if err != nil {
+		return nil, err
+	}
+	return decodeGenericOrEmpty(out), nil
+}
+
 // WorktreeList runs `delta --json worktree list [--thread <threadID>]`.
 func (c *Client) WorktreeList(ctx context.Context, threadID string) (WorktreeListResult, error) {
 	args := []string{"worktree", "list"}

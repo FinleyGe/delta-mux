@@ -50,6 +50,7 @@ type Model struct {
 	modal         activeModal
 	newModal      newModalState
 	forkModal     forkModalState
+	projectsModal projectsModalState
 	settingsModal settingsModalState
 	tagInput      textinput.Model
 	targetNode  daemon.NodeView
@@ -407,12 +408,13 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if submit {
 			req := daemon.CreateWorktreeRequest{
-				RepoPath: strings.TrimSpace(m.newModal.repoInput.Value()),
-				Name:     strings.TrimSpace(m.newModal.nameInput.Value()),
-				Tag:      strings.TrimSpace(m.newModal.tagInput.Value()),
-				Revision: strings.TrimSpace(m.newModal.revInput.Value()),
-				Preset:   m.newModal.presets[m.newModal.presetIdx],
-				OpenTab:  true,
+				RepoPath:   strings.TrimSpace(m.newModal.repoInput.Value()),
+				ExtraRepos: m.newModal.selectedExtraRepos(),
+				Name:       strings.TrimSpace(m.newModal.nameInput.Value()),
+				Tag:        strings.TrimSpace(m.newModal.tagInput.Value()),
+				Revision:   strings.TrimSpace(m.newModal.revInput.Value()),
+				Preset:     m.newModal.presets[m.newModal.presetIdx],
+				OpenTab:    true,
 			}
 			m.modal = modalNone
 			m.busy = true
@@ -422,6 +424,27 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.busyLabel = fmt.Sprintf("Creating %q...", displayName)
 			return m, tea.Batch(m.spinner.Tick, m.createWorktreeCmd(req))
+		}
+		return m, cmd
+
+	case modalProjects:
+		action, cmd := m.projectsModal.update(msg)
+		switch action.kind {
+		case projectsActionClose:
+			m.modal = modalNone
+			return m, nil
+		case projectsActionAttach:
+			nodeID := m.projectsModal.node.Node.ID
+			m.modal = modalNone
+			m.busy = true
+			m.busyLabel = fmt.Sprintf("Attaching %s...", filepath.Base(action.repoPath))
+			return m, tea.Batch(m.spinner.Tick, m.attachRepoCmd(nodeID, action.repoPath))
+		case projectsActionDetach:
+			nodeID := m.projectsModal.node.Node.ID
+			m.modal = modalNone
+			m.busy = true
+			m.busyLabel = fmt.Sprintf("Detaching %s...", action.repoName)
+			return m, tea.Batch(m.spinner.Tick, m.detachRepoCmd(nodeID, action.worktreeRef, action.repoName))
 		}
 		return m, cmd
 
@@ -762,6 +785,18 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.busyLabel = fmt.Sprintf("Setting preset %q...", nextPreset)
 		return m, tea.Batch(m.spinner.Tick, m.updatePresetCmd(nv.Node.ID, nextPreset))
 
+	case config.MatchKey(key, kb.Projects):
+		nv, ok := m.selectedNode()
+		if !ok {
+			return m, m.setToast("Select a worktree to manage projects", true)
+		}
+		if nv.Node.Archived {
+			return m, m.setToast("Unarchive worktree before managing projects", true)
+		}
+		m.projectsModal = initProjectsModal(nv, m.state.Repos)
+		m.modal = modalProjects
+		return m, textinput.Blink
+
 	case config.MatchKey(key, kb.Settings):
 		m.settingsModal = initSettingsModal(m.state)
 		m.modal = modalSettings
@@ -1015,6 +1050,43 @@ func (m Model) updatePresetCmd(id, preset string) tea.Cmd {
 	}
 }
 
+func (m Model) attachRepoCmd(id, repoPath string) tea.Cmd {
+	c := m.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		var resp daemon.ActionNodeResponse
+		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/attach", daemon.AttachRepoRequest{RepoPath: repoPath}, &resp); err != nil {
+			return actionDoneMsg{err: err}
+		}
+		toast := resp.Notice
+		if toast == "" {
+			toast = fmt.Sprintf("Attached %s", filepath.Base(repoPath))
+		}
+		return actionDoneMsg{toast: toast, refresh: true, selectID: id}
+	}
+}
+
+func (m Model) detachRepoCmd(id, worktreeRef, repoName string) tea.Cmd {
+	c := m.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		var resp daemon.ActionNodeResponse
+		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/detach", daemon.DetachRepoRequest{
+			WorktreeRef: worktreeRef,
+			RepoName:    repoName,
+		}, &resp); err != nil {
+			return actionDoneMsg{err: err}
+		}
+		toast := resp.Notice
+		if toast == "" {
+			toast = fmt.Sprintf("Detached %s", repoName)
+		}
+		return actionDoneMsg{toast: toast, refresh: true, selectID: id}
+	}
+}
+
 func (m Model) saveConfigCmd(req daemon.UpdateConfigRequest) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
@@ -1054,6 +1126,8 @@ func (m Model) View() string {
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.newModal.view())
 	case modalFork:
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.forkModal.view())
+	case modalProjects:
+		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.projectsModal.view())
 	case modalTag:
 		body := styleModalTitle.Render("Edit Tag / Group") + "\n\n" +
 			styleMuted.Render("Worktree: "+m.targetNode.Node.Name) + "\n\n" +
@@ -1235,9 +1309,9 @@ func (m Model) renderTreePane(paneW, paneH int) string {
 			}
 			itemLines = append(itemLines, rowLine)
 
-			// Delta-style subtitle on root items: `repo · tag · preset`
+			// Delta-style subtitle on root items: `repo(s) · tag · preset`
 			if r.Depth == 0 {
-				subParts := []string{nv.Node.RepoName}
+				subParts := []string{nv.Node.RepoSummary()}
 				if nv.Node.Tag != "" {
 					subParts = append(subParts, nv.Node.Tag)
 				}
@@ -1311,7 +1385,33 @@ func (m Model) renderDetailPane(paneW, paneH int) string {
 		b.WriteString(styleLabel.Render(fmt.Sprintf("%-11s", k+":")) + " " + styleRowNormal.Render(padOrTrim(v, innerW-12)) + "\n")
 	}
 
-	writeKV("Repo", n.RepoName)
+	kb := m.keybindings()
+	wts := n.EffectiveWorktrees()
+	if len(wts) <= 1 {
+		writeKV("Repo", fmt.Sprintf("%s  (%s projects)", n.RepoName, config.PrimaryKey(kb.Projects)))
+	} else {
+		writeKV("Projects", fmt.Sprintf("%d attached  (%s manage)", len(wts), config.PrimaryKey(kb.Projects)))
+		branchByDir := make(map[string]string, len(nv.RepoGit))
+		for _, rg := range nv.RepoGit {
+			if rg.MountDir != "" && rg.Git.Branch != "" {
+				branchByDir[rg.MountDir] = rg.Git.Branch
+			}
+		}
+		for i, wt := range wts {
+			tag := ""
+			if i == 0 {
+				tag = "*"
+			}
+			info := wt.RepoName + tag
+			if br := branchByDir[wt.MountDir]; br != "" {
+				info += " [" + br + "]"
+			}
+			if wt.MountDir != "" {
+				info += "  " + wt.MountDir
+			}
+			b.WriteString("  " + styleMuted.Render("• ") + styleRowNormal.Render(padOrTrim(info, innerW-4)) + "\n")
+		}
+	}
 	tagLabel := n.Tag
 	if tagLabel == "" {
 		tagLabel = "Untagged"
@@ -1324,7 +1424,6 @@ func (m Model) renderDetailPane(paneW, paneH int) string {
 	if presetName == "" {
 		presetName = "shell"
 	}
-	kb := m.keybindings()
 	writeKV("Preset", fmt.Sprintf("%s  (%s switch · %s settings)", presetName, config.PrimaryKey(kb.Preset), config.PrimaryKey(kb.Settings)))
 	cmdDisplay := "(interactive login $SHELL)"
 	if pCfg, ok := m.state.Presets[presetName]; ok {
@@ -1338,8 +1437,10 @@ func (m Model) renderDetailPane(paneW, paneH int) string {
 	}
 	writeKV("Startup", cmdDisplay)
 	writeKV("Thread", n.ThreadID)
-	writeKV("Timeline", n.WorktreeRef)
-	writeKV("Mount", n.MountDir)
+	if len(wts) <= 1 {
+		writeKV("Timeline", n.WorktreeRef)
+		writeKV("Mount", n.MountDir)
+	}
 	writeKV("Tab", n.TabName)
 	if n.HandoffFile != "" {
 		writeKV("Handoff", n.HandoffFile)
@@ -1434,6 +1535,7 @@ func (m Model) renderFooter(w int) string {
 		{config.PrimaryKey(kb.Unmount), "unmount"},
 		{config.PrimaryKey(kb.New), "new"},
 		{config.PrimaryKey(kb.Fork), "fork"},
+		{config.PrimaryKey(kb.Projects), "repos"},
 		{config.PrimaryKey(kb.Diff), "diff"},
 		{config.PrimaryKey(kb.Merge), "merge"},
 		{config.PrimaryKey(kb.Archive), "archive"},

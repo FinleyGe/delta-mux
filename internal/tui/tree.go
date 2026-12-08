@@ -271,11 +271,19 @@ func groupKeyFor(nv daemon.NodeView, mode GroupMode) string {
 }
 
 func nodeMatches(nv daemon.NodeView, q string) bool {
-	return strings.Contains(strings.ToLower(nv.Node.Name), q) ||
+	if strings.Contains(strings.ToLower(nv.Node.Name), q) ||
 		strings.Contains(strings.ToLower(nv.Node.RepoName), q) ||
 		strings.Contains(strings.ToLower(nv.Node.Tag), q) ||
 		strings.Contains(strings.ToLower(nv.Node.ThreadID), q) ||
-		strings.Contains(strings.ToLower(nv.Node.ID), q)
+		strings.Contains(strings.ToLower(nv.Node.ID), q) {
+		return true
+	}
+	for _, r := range nv.Node.RepoNames() {
+		if strings.Contains(strings.ToLower(r), q) {
+			return true
+		}
+	}
+	return false
 }
 
 func nodeActivityRank(nv daemon.NodeView) int {

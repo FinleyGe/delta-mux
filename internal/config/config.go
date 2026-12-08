@@ -43,6 +43,7 @@ type KeybindingsConfig struct {
 	OpenDelta    []string `toml:"open_delta" json:"open_delta"`
 	Tag          []string `toml:"tag" json:"tag"`
 	Preset       []string `toml:"preset" json:"preset"`
+	Projects     []string `toml:"projects" json:"projects"`
 	Group        []string `toml:"group" json:"group"`
 	Filter       []string `toml:"filter" json:"filter"`
 	ShowArchived []string `toml:"show_archived" json:"show_archived"`
@@ -78,6 +79,7 @@ func DefaultKeybindings() KeybindingsConfig {
 		OpenDelta:    []string{"o"},
 		Tag:          []string{"t"},
 		Preset:       []string{"p"},
+		Projects:     []string{"P"},
 		Group:        []string{"g"},
 		Filter:       []string{"/"},
 		ShowArchived: []string{"H"},
@@ -133,6 +135,7 @@ func (k KeybindingsConfig) WithDefaults() KeybindingsConfig {
 		OpenDelta:    mergeKeySlice(d.OpenDelta, k.OpenDelta),
 		Tag:          mergeKeySlice(d.Tag, k.Tag),
 		Preset:       mergeKeySlice(d.Preset, k.Preset),
+		Projects:     mergeKeySlice(d.Projects, k.Projects),
 		Group:        mergeKeySlice(d.Group, k.Group),
 		Filter:       mergeKeySlice(d.Filter, k.Filter),
 		ShowArchived: mergeKeySlice(d.ShowArchived, k.ShowArchived),
@@ -498,6 +501,7 @@ unarchive = ["u"]
 open_delta = ["o"]
 tag = ["t"]
 preset = ["p"]
+projects = ["P"]
 group = ["g"]
 filter = ["/"]
 show_archived = ["H"]
