@@ -49,7 +49,7 @@ func initNewModal(repos []daemon.RepoSuggestion, presets []string, defaultPreset
 	styleTextInput(&ri)
 
 	ni := textinput.New()
-	ni.Placeholder = "e.g. feat-oauth-pkce"
+	ni.Placeholder = "New Thread (optional)"
 	ni.CharLimit = 96
 	ni.Width = 48
 	styleTextInput(&ni)
@@ -101,7 +101,13 @@ func initNewModal(repos []daemon.RepoSuggestion, presets []string, defaultPreset
 				}
 			}
 		}
-		st.nameInput.Focus()
+		if len(repos) > 1 {
+			st.focus = 0
+			st.repoInput.Focus()
+		} else {
+			st.focus = 1
+			st.nameInput.Focus()
+		}
 	} else {
 		st.focus = 0
 		st.repoInput.Focus()
@@ -184,10 +190,10 @@ func (s *newModalState) update(msg tea.KeyMsg) (submit bool, cancel bool, cmd te
 			return false, false, nil
 		}
 	case "enter":
-		if strings.TrimSpace(s.repoInput.Value()) != "" && strings.TrimSpace(s.nameInput.Value()) != "" {
+		if strings.TrimSpace(s.repoInput.Value()) != "" {
 			return true, false, nil
 		}
-		s.focus = (s.focus + 1) % 5
+		s.focus = 0
 		s.applyFocus()
 		return false, false, nil
 	}
@@ -245,7 +251,7 @@ type forkModalState struct {
 
 func initForkModal(parent daemon.NodeView, presets []string, defaultPreset string) forkModalState {
 	ni := textinput.New()
-	ni.Placeholder = "e.g. spike-pkce"
+	ni.Placeholder = "Fork (optional)"
 	ni.CharLimit = 96
 	ni.Width = 52
 	styleTextInput(&ni)
@@ -327,10 +333,7 @@ func (s *forkModalState) update(msg tea.KeyMsg) (submit bool, cancel bool, cmd t
 			return false, false, nil
 		}
 	case "enter":
-		if strings.TrimSpace(s.nameInput.Value()) != "" {
-			return true, false, nil
-		}
-		return false, false, nil
+		return true, false, nil
 	}
 
 	switch s.focus {

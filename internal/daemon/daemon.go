@@ -610,9 +610,10 @@ func (s *Server) createRootWorktree(ctx context.Context, req CreateWorktreeReque
 	if runGitOutput(ctx, repoPath, "--no-optional-locks", "rev-parse", "--git-dir") == "" {
 		return ActionNodeResponse{}, fmt.Errorf("%q is not a git repository", repoPath)
 	}
-	name := strings.TrimSpace(req.Name)
+	rawName := strings.TrimSpace(req.Name)
+	name := rawName
 	if name == "" {
-		return ActionNodeResponse{}, fmt.Errorf("name is required")
+		name = "New Thread"
 	}
 
 	s.mu.RLock()
@@ -635,7 +636,7 @@ func (s *Server) createRootWorktree(ctx context.Context, req CreateWorktreeReque
 	if err != nil {
 		return ActionNodeResponse{}, fmt.Errorf("delta worktree create: %w", err)
 	}
-	thRes, err := s.Delta.ThreadCreate(ctx, name, cfg.DefaultVisibility, cfg.Organization)
+	thRes, err := s.Delta.ThreadCreate(ctx, rawName, cfg.DefaultVisibility, cfg.Organization)
 	if err != nil {
 		return ActionNodeResponse{}, fmt.Errorf("delta thread create: %w", err)
 	}
@@ -691,9 +692,10 @@ func (s *Server) forkWorktree(ctx context.Context, parentRef string, req ForkWor
 	if !ok {
 		return ActionNodeResponse{}, fmt.Errorf("parent worktree %q not found", parentRef)
 	}
-	name := strings.TrimSpace(req.Name)
+	rawName := strings.TrimSpace(req.Name)
+	name := rawName
 	if name == "" {
-		return ActionNodeResponse{}, fmt.Errorf("fork name is required")
+		name = "Fork"
 	}
 
 	s.mu.RLock()
@@ -711,7 +713,7 @@ func (s *Server) forkWorktree(ctx context.Context, parentRef string, req ForkWor
 	presetName, _ := cfg.ResolvePreset(parent.RepoPath, presetReq)
 
 	// Fork as an isolated subthread (NEVER --shared-worktrees).
-	forkRes, err := s.Delta.ThreadForkSubthread(ctx, parent.ThreadID, name)
+	forkRes, err := s.Delta.ThreadForkSubthread(ctx, parent.ThreadID, rawName)
 	if err != nil {
 		return ActionNodeResponse{}, fmt.Errorf("delta thread fork: %w", err)
 	}
@@ -1147,13 +1149,14 @@ func (s *Server) openNodeTab(ctx context.Context, node store.WorktreeNode, isFor
 	}
 
 	env := map[string]string{
-		"WT_DIR":            node.MountDir,
-		"WT_THREAD_ID":      node.ThreadID,
-		"WT_WORKTREE_REF":   node.WorktreeRef,
-		"WT_REPO":           node.RepoName,
-		"WT_NAME":           node.Name,
-		"WT_TAG":            node.Tag,
-		"DELTA_MUX_NODE_ID": node.ID,
+		"WT_DIR":                  node.MountDir,
+		"WT_THREAD_ID":            node.ThreadID,
+		"WT_WORKTREE_REF":         node.WorktreeRef,
+		"WT_REPO":                 node.RepoName,
+		"WT_NAME":                 node.Name,
+		"WT_TAG":                  node.Tag,
+		"DELTA_MUX_NODE_ID":       node.ID,
+		"DELTA_MUX_MANAGED_MOUNT": "1",
 	}
 	if node.ParentID != "" {
 		if parent, ok := s.Store.Get(node.ParentID); ok {
@@ -1543,6 +1546,11 @@ treeLoop:
 			}
 			if existing.RepoName == "" && repoName != "" {
 				existing.RepoName = repoName
+				changed = true
+			}
+			if (existing.Name == "New Thread" || existing.Name == "Fork") &&
+				displayName != "" && displayName != "New Thread" && displayName != "Fork" {
+				existing.Name = displayName
 				changed = true
 			}
 			if existing.Source == "synced" && existing.Archived {

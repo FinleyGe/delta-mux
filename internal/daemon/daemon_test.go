@@ -17,9 +17,10 @@ import (
 )
 
 type fakeMux struct {
-	mu     sync.Mutex
-	tabs   map[string]string
-	closed []string
+	mu       sync.Mutex
+	tabs     map[string]string
+	closed   []string
+	lastSpec mux.TabSpec
 }
 
 func newFakeMux() *fakeMux {
@@ -31,9 +32,29 @@ func (f *fakeMux) Available() error { return nil }
 func (f *fakeMux) EnsureTab(_ context.Context, spec mux.TabSpec) (mux.TabHandle, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	copied := spec
+	if spec.Env != nil {
+		copied.Env = make(map[string]string, len(spec.Env))
+		for k, v := range spec.Env {
+			copied.Env[k] = v
+		}
+	}
+	f.lastSpec = copied
 	id := "tab-" + spec.NodeID
 	f.tabs[spec.TabName] = id
 	return mux.TabHandle{Name: spec.TabName, ID: id}, nil
+}
+func (f *fakeMux) lastTabSpec() mux.TabSpec {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	copied := f.lastSpec
+	if f.lastSpec.Env != nil {
+		copied.Env = make(map[string]string, len(f.lastSpec.Env))
+		for k, v := range f.lastSpec.Env {
+			copied.Env[k] = v
+		}
+	}
+	return copied
 }
 func (f *fakeMux) FocusTab(_ context.Context, _ mux.TabHandle) error { return nil }
 func (f *fakeMux) CloseTab(_ context.Context, h mux.TabHandle) error {
@@ -189,6 +210,40 @@ func TestDaemonFullWorktreeLifecycle(t *testing.T) {
 	if !created.Node.Mounted || !created.TabOpened || created.Node.Node.WorktreeRef != "wt-root#t=1.10" {
 		t.Fatalf("unexpected created response: %+v", created)
 	}
+	rootSpec := fm.lastTabSpec()
+	wantRootEnv := map[string]string{
+		"WT_DIR":                  created.Node.Node.MountDir,
+		"WT_THREAD_ID":            "th_root",
+		"WT_WORKTREE_REF":         "wt-root#t=1.10",
+		"WT_REPO":                 "FastGPT",
+		"WT_NAME":                 "OAuth Auth",
+		"WT_TAG":                  "Feat",
+		"DELTA_MUX_NODE_ID":       created.Node.Node.ID,
+		"DELTA_MUX_MANAGED_MOUNT": "1",
+	}
+	for k, want := range wantRootEnv {
+		if got := rootSpec.Env[k]; got != want {
+			t.Fatalf("root tab env[%q] = %q, want %q (all=%v)", k, got, want, rootSpec.Env)
+		}
+	}
+	for _, forbidden := range []string{"DELTA_CURRENT_THREAD_ID", "DELTA_CLI_INTEGRATION", "DELTA_THREAD_TITLE"} {
+		if _, exists := rootSpec.Env[forbidden]; exists {
+			t.Fatalf("root tab env unexpectedly contained %q: %v", forbidden, rootSpec.Env)
+		}
+	}
+
+	// 1b. Creating a root worktree with empty name defaults to "New Thread".
+	var defaultNamed ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees", CreateWorktreeRequest{
+		RepoPath: repoDir,
+		Name:     "",
+		OpenTab:  false,
+	}, &defaultNamed); err != nil {
+		t.Fatalf("create root with empty name failed: %v", err)
+	}
+	if defaultNamed.Node.Node.Name != "New Thread" {
+		t.Fatalf("expected default name 'New Thread', got %q", defaultNamed.Node.Node.Name)
+	}
 
 	// 2. Fork isolated child worktree + verify handoff.md.
 	var forked ActionNodeResponse
@@ -208,6 +263,21 @@ func TestDaemonFullWorktreeLifecycle(t *testing.T) {
 	handoffRaw, err := os.ReadFile(forked.Node.Node.HandoffFile)
 	if err != nil || !strings.Contains(string(handoffRaw), "Add PKCE helper") || !strings.Contains(string(handoffRaw), "build oauth") {
 		t.Fatalf("unexpected handoff content: err=%v content=%s", err, string(handoffRaw))
+	}
+	forkSpec := fm.lastTabSpec()
+	wantForkEnv := map[string]string{
+		"WT_DIR":                  forked.Node.Node.MountDir,
+		"WT_THREAD_ID":            "th_child",
+		"WT_WORKTREE_REF":         "wt-root#t=1.20",
+		"WT_PARENT_THREAD_ID":     "th_root",
+		"WT_HANDOFF_FILE":         forked.Node.Node.HandoffFile,
+		"DELTA_MUX_NODE_ID":       forked.Node.Node.ID,
+		"DELTA_MUX_MANAGED_MOUNT": "1",
+	}
+	for k, want := range wantForkEnv {
+		if got := forkSpec.Env[k]; got != want {
+			t.Fatalf("fork tab env[%q] = %q, want %q (all=%v)", k, got, want, forkSpec.Env)
+		}
 	}
 
 	// 3. Diff preview child -> parent.

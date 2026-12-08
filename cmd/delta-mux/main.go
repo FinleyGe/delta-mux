@@ -87,8 +87,8 @@ Usage:
   delta-mux daemon                 Run foreground worktree mount supervisor daemon
 
 Worktree commands (every item = 1 isolated Delta worktree):
-  delta-mux new --repo <path> --name <name> [--tag <tag>] [--preset <p>] [--rev <rev>] [--no-tab]
-  delta-mux fork <target> --name <name> [--tag <tag>] [--prompt <text>] [--preset <p>] [--no-tab]
+  delta-mux new [--repo <path>] [--name <name>] [--tag <tag>] [--preset <p>] [--rev <rev>] [--no-tab]
+  delta-mux fork <target> [--name <name>] [--tag <tag>] [--prompt <text>] [--preset <p>] [--no-tab]
   delta-mux ls [--all] [--json]
   delta-mux diff <target>
   delta-mux merge <target>
@@ -263,7 +263,7 @@ func cmdDaemon(args []string) error {
 func cmdNew(args []string) error {
 	fs := flag.NewFlagSet("new", flag.ContinueOnError)
 	repo := fs.String("repo", "", "path to local git repository (defaults to current directory)")
-	name := fs.String("name", "", "worktree name (required)")
+	name := fs.String("name", "", "worktree name (optional, defaults to New Thread)")
 	tag := fs.String("tag", "", "optional tag/group (e.g. Feat, Perf)")
 	preset := fs.String("preset", "", "startup preset (e.g. agy, claude, shell)")
 	rev := fs.String("rev", "", "optional git revision (defaults to HEAD)")
@@ -278,9 +278,6 @@ func cmdNew(args []string) error {
 			return err
 		}
 		repoPath = cwd
-	}
-	if strings.TrimSpace(*name) == "" {
-		return fmt.Errorf("--name is required")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -310,16 +307,13 @@ func cmdFork(args []string) error {
 	}
 	target := args[0]
 	fs := flag.NewFlagSet("fork", flag.ContinueOnError)
-	name := fs.String("name", "", "forked worktree name (required)")
+	name := fs.String("name", "", "forked worktree name (optional, defaults to Fork)")
 	tag := fs.String("tag", "", "optional tag (inherits parent by default)")
 	prompt := fs.String("prompt", "", "subtask handoff prompt written into handoff.md")
 	preset := fs.String("preset", "", "startup preset")
 	noTab := fs.Bool("no-tab", false, "do not open a Zellij tab")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
-	}
-	if strings.TrimSpace(*name) == "" {
-		return fmt.Errorf("--name is required")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

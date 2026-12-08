@@ -84,6 +84,67 @@ esac
 	}
 }
 
+func TestWriteLauncherScriptEnvContract(t *testing.T) {
+	dir := t.TempDir()
+	drv := NewZellijDriver("/bin/true", "delta-mux", filepath.Join(dir, "zellij.kdl"), filepath.Join(dir, "launchers"))
+
+	scriptPath, err := drv.WriteLauncherScript(TabSpec{
+		NodeID:  "wt_contract",
+		TabName: "FastGPT/Contract",
+		WorkDir: dir,
+		Command: "agy",
+		Env: map[string]string{
+			"WT_DIR":                  dir,
+			"WT_THREAD_ID":            "th_contract",
+			"WT_WORKTREE_REF":         "wt-1#t=1.10",
+			"WT_REPO":                 "FastGPT",
+			"WT_NAME":                 "Contract",
+			"WT_TAG":                  "Feat",
+			"DELTA_MUX_NODE_ID":       "wt_contract",
+			"DELTA_MUX_MANAGED_MOUNT": "1",
+			// Blocked Delta scoping vars must never be exported even if passed in Env.
+			"DELTA_CURRENT_THREAD_ID": "th_leaked",
+			"DELTA_CLI_INTEGRATION":   "1",
+			"DELTA_THREAD_TITLE":      "Leaked Title",
+		},
+	})
+	if err != nil {
+		t.Fatalf("WriteLauncherScript failed: %v", err)
+	}
+	raw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(raw)
+
+	wantLines := []string{
+		"unset DELTA_CURRENT_THREAD_ID DELTA_CLI_INTEGRATION DELTA_THREAD_TITLE",
+		"export DELTA_MUX_MANAGED_MOUNT='1'",
+		"export DELTA_MUX_NODE_ID='wt_contract'",
+		"export WT_DIR='" + dir + "'",
+		"export WT_NAME='Contract'",
+		"export WT_REPO='FastGPT'",
+		"export WT_TAG='Feat'",
+		"export WT_THREAD_ID='th_contract'",
+		"export WT_WORKTREE_REF='wt-1#t=1.10'",
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(script, want) {
+			t.Fatalf("launcher script missing %q:\n%s", want, script)
+		}
+	}
+
+	for _, forbidden := range []string{
+		"export DELTA_CURRENT_THREAD_ID=",
+		"export DELTA_CLI_INTEGRATION=",
+		"export DELTA_THREAD_TITLE=",
+	} {
+		if strings.Contains(script, forbidden) {
+			t.Fatalf("launcher script leaked %q:\n%s", forbidden, script)
+		}
+	}
+}
+
 func TestRenderConfigValidatesWithRealZellij(t *testing.T) {
 	bin, err := FindZellij()
 	if err != nil {

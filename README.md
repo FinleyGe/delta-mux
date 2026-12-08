@@ -111,5 +111,29 @@ next_tab = ["Alt ]"]
 unlock_mode = ["Alt g"]
 ```
 
-Every spawned tab receives these environment variables:
-`$WT_DIR`, `$WT_THREAD_ID`, `$WT_PARENT_THREAD_ID`, `$WT_PARENT_DIR`, `$WT_WORKTREE_REF`, `$WT_REPO`, `$WT_NAME`, `$WT_TAG`, `$WT_HANDOFF_FILE`, `$DELTA_MUX_NODE_ID`.
+## Environment Variables & `agy-delta` Integration
+
+Every spawned worktree tab receives these environment variables (while `DELTA_CURRENT_THREAD_ID`, `DELTA_CLI_INTEGRATION`, and `DELTA_THREAD_TITLE` are explicitly unset and never re-exported):
+
+| Variable | Description |
+| --- | --- |
+| `WT_DIR` | Mounted local checkout directory for this worktree |
+| `WT_THREAD_ID` | Delta thread ID associated with this worktree |
+| `WT_WORKTREE_REF` | Delta worktree reference (`<worktree>#t=<timeline>`) |
+| `WT_REPO` | Repository display name |
+| `WT_NAME` | Worktree / thread display name |
+| `WT_TAG` | Sidebar group tag |
+| `WT_PARENT_THREAD_ID` | Parent Delta thread ID (forked worktrees only) |
+| `WT_PARENT_DIR` | Parent mounted checkout directory (forked worktrees only) |
+| `WT_HANDOFF_FILE` | Path to generated `handoff.md` (forked worktrees only) |
+| `DELTA_MUX_NODE_ID` | Internal `delta-mux` node ID |
+| `DELTA_MUX_MANAGED_MOUNT` | Always `"1"` — signals that `delta-mux` already owns and supervises the `delta thread mount` process for this tab |
+
+### Cooperation with `agy-delta`
+
+`delta-mux` and `agy-delta` have a clean outer/inner boundary:
+
+- **`delta-mux` (outer)**: owns isolated worktree timelines (`#t=<timeline>`), long-lived `delta thread mount` supervision, and Zellij tabs.
+- **`agy-delta` (inner)**: owns Antigravity ↔ Delta conversation recording inside a running `agy` session.
+
+When `agy` runs inside a `delta-mux` tab with `agy-delta` installed, `agy-delta` reads `WT_THREAD_ID` and `DELTA_MUX_MANAGED_MOUNT=1` to attach to the existing Delta thread and skip spawning a duplicate `delta thread mount`.

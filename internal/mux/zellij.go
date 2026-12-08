@@ -255,6 +255,9 @@ func (z *ZellijDriver) WriteLauncherScript(spec TabSpec) (string, error) {
 
 	keys := make([]string, 0, len(spec.Env))
 	for k := range spec.Env {
+		if isBlockedDeltaEnvKey(k) {
+			continue
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
@@ -286,6 +289,15 @@ func (z *ZellijDriver) WriteLauncherScript(spec TabSpec) (string, error) {
 		return "", fmt.Errorf("write launcher script: %w", err)
 	}
 	return scriptPath, nil
+}
+
+func isBlockedDeltaEnvKey(k string) bool {
+	switch k {
+	case "DELTA_CURRENT_THREAD_ID", "DELTA_CLI_INTEGRATION", "DELTA_THREAD_TITLE":
+		return true
+	default:
+		return false
+	}
 }
 
 var (

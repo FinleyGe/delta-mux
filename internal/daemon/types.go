@@ -8,7 +8,7 @@ import (
 
 // DaemonAPIVersion is bumped whenever daemon IPC routes or schemas change incompatibly.
 // Clients automatically replace stale daemons running an older API version.
-const DaemonAPIVersion = 5
+const DaemonAPIVersion = 7
 
 // HealthResponse is returned by GET /health.
 type HealthResponse struct {

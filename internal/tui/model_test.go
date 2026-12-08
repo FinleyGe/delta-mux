@@ -245,11 +245,16 @@ func TestModelKeyTransitions(t *testing.T) {
 		t.Fatalf("expected GroupByRepo after 'g', got %v", m.groupMode)
 	}
 
-	// Pressing 'n' opens New Worktree modal; 'esc' closes it.
+	// Pressing 'n' with repos allows immediate Enter to create a default "New Thread" without typing a name.
+	m.state.Repos = []daemon.RepoSuggestion{{Name: "FastGPT", Path: "/Volumes/Code/FastGPT"}}
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
 	m = updated.(Model)
 	if m.modal != modalNew {
 		t.Fatalf("expected modalNew, got %v", m.modal)
+	}
+	submit, cancel, _ := m.newModal.update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !submit || cancel {
+		t.Fatalf("expected Enter with empty name to submit New modal, got submit=%v cancel=%v", submit, cancel)
 	}
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	m = updated.(Model)

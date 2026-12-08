@@ -416,7 +416,11 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.modal = modalNone
 			m.busy = true
-			m.busyLabel = fmt.Sprintf("Creating worktree %q...", req.Name)
+			displayName := req.Name
+			if displayName == "" {
+				displayName = "New Thread"
+			}
+			m.busyLabel = fmt.Sprintf("Creating %q...", displayName)
 			return m, tea.Batch(m.spinner.Tick, m.createWorktreeCmd(req))
 		}
 		return m, cmd
@@ -438,7 +442,11 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.modal = modalNone
 			m.busy = true
-			m.busyLabel = fmt.Sprintf("Forking %q...", req.Name)
+			displayName := req.Name
+			if displayName == "" {
+				displayName = "Fork"
+			}
+			m.busyLabel = fmt.Sprintf("Forking %q...", displayName)
 			return m, tea.Batch(m.spinner.Tick, m.forkWorktreeCmd(parentID, req))
 		}
 		return m, cmd
