@@ -144,7 +144,7 @@ delta-mux doctor                                              # 检查 delta、z
 
 ### 命令行补全（Shell Completion）
 
-`delta-mux` 内置 `zsh`、`bash` 和 `fish` 动态命令行补全，直接读取本地状态即可 Tab 补全子命令、参数选项、Worktree ID（`merge`、`diff`、`fork`、`attach`、`detach`、`unmount`、`archive`、`unarchive`、`open` 等命令会附带名称、父节点、仓库与 Tag 说明）、已挂载仓库名、启动预设与 Tag：
+`delta-mux` 内置 `zsh`、`bash` 和 `fish` 动态命令行补全，直接读取本地状态即可 Tab 补全子命令、参数选项、Worktree ID（`merge`、`diff`、`fork`、`attach`、`detach`、`unmount`、`archive`、`unarchive`、`open`、`resume`、`session` 等命令会附带名称、父节点、仓库与 Tag 说明）、已挂载仓库名、Agent 名称、已记录会话 ID、启动预设与 Tag：
 
 ```bash
 # zsh（添加到 ~/.zshrc）

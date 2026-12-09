@@ -144,7 +144,7 @@ delta-mux doctor                                              # Check delta, zel
 
 ### Shell Completion
 
-`delta-mux` ships dynamic shell completions for `zsh`, `bash`, and `fish` — completing subcommands, flags, worktree IDs (with name, parent, repo, and tag descriptions for `merge`, `diff`, `fork`, `attach`, `detach`, `unmount`, `archive`, `unarchive`, `open`), attached repository names, presets, and tags directly from local state:
+`delta-mux` ships dynamic shell completions for `zsh`, `bash`, and `fish` — completing subcommands, flags, worktree IDs (with name, parent, repo, and tag descriptions for `merge`, `diff`, `fork`, `attach`, `detach`, `unmount`, `archive`, `unarchive`, `open`, `resume`, `session`), attached repository names, agents, recorded session IDs, presets, and tags directly from local state:
 
 ```bash
 # zsh (~/.zshrc)
