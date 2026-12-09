@@ -134,7 +134,23 @@ delta-mux archive oauth-pkce                                  # 优雅卸载并�
 delta-mux unarchive oauth-pkce                                # 恢复已归档工作区并重新挂载
 delta-mux open oauth-pkce                                     # 在 Delta Desktop 中打开线程
 delta-mux adopt <thread-id> [--name <name>] [--tag <tag>]     # 接管已有的 Delta 线程
+delta-mux completion <zsh|bash|fish>                          # 生成 Shell 命令行补全脚本
 delta-mux doctor                                              # 检查 delta、zellij、配置与守护进程状态
+```
+
+### 命令行补全（Shell Completion）
+
+`delta-mux` 内置 `zsh`、`bash` 和 `fish` 动态命令行补全，直接读取本地状态即可 Tab 补全子命令、参数选项、Worktree ID（`merge`、`diff`、`fork`、`attach`、`detach`、`unmount`、`archive`、`unarchive`、`open` 等命令会附带名称、父节点、仓库与 Tag 说明）、已挂载仓库名、启动预设与 Tag：
+
+```bash
+# zsh（添加到 ~/.zshrc）
+source <(delta-mux completion zsh)
+
+# bash（添加到 ~/.bashrc 或 ~/.bash_profile）
+source <(delta-mux completion bash)
+
+# fish（写入补全目录即可生效）
+delta-mux completion fish > ~/.config/fish/completions/delta-mux.fish
 ```
 
 ## 配置（`~/.config/delta-mux/config.toml`）

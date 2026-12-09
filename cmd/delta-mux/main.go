@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/FinleyGe/delta-mux/internal/completion"
 	"github.com/FinleyGe/delta-mux/internal/config"
 	"github.com/FinleyGe/delta-mux/internal/daemon"
 	"github.com/FinleyGe/delta-mux/internal/delta"
@@ -66,6 +67,12 @@ func run(args []string) error {
 		return cmdAdopt(args[1:])
 	case "config":
 		return cmdConfig(args[1:])
+	case "completion":
+		return cmdCompletion(args[1:])
+	case "__complete":
+		return cmdComplete(args[1:], true)
+	case "__completeNoDesc":
+		return cmdComplete(args[1:], false)
 	case "doctor":
 		return cmdDoctor(args[1:])
 	case "version", "--version", "-v":
@@ -108,6 +115,7 @@ Utility commands:
   delta-mux config edit            Open config.toml in $VISUAL / $EDITOR
   delta-mux config init [--force]  Write starter config.toml
   delta-mux config path            Show config and data directory paths
+  delta-mux completion <zsh|bash|fish> Generate shell completion script
   delta-mux doctor                 Check delta, zellij, config, and daemon health
   delta-mux version                Show version
 `)
@@ -764,6 +772,32 @@ func cmdConfig(args []string) error {
 		return nil
 	}
 	return fmt.Errorf("usage: delta-mux config [show | edit | init [--force] | path]")
+}
+
+func cmdCompletion(args []string) error {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, completion.UsageText())
+		return fmt.Errorf("usage: delta-mux completion <zsh|bash|fish>")
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Print(completion.UsageText())
+		return nil
+	}
+	script, err := completion.Script(args[0])
+	if err != nil {
+		fmt.Fprint(os.Stderr, completion.UsageText())
+		return err
+	}
+	fmt.Print(script)
+	return nil
+}
+
+func cmdComplete(args []string, includeDesc bool) error {
+	ctx := completion.LoadContext()
+	res := completion.Complete(args, ctx)
+	fmt.Print(completion.FormatResult(res, includeDesc))
+	return nil
 }
 
 func cmdDoctor(args []string) error {

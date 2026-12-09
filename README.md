@@ -134,7 +134,23 @@ delta-mux archive oauth-pkce                                  # Gracefully unmou
 delta-mux unarchive oauth-pkce                                # Restore archived worktree & remount
 delta-mux open oauth-pkce                                     # Open thread in Delta Desktop
 delta-mux adopt <thread-id> [--name <name>] [--tag <tag>]     # Import an existing Delta thread
+delta-mux completion <zsh|bash|fish>                          # Generate shell completion script
 delta-mux doctor                                              # Check delta, zellij, config, and daemon health
+```
+
+### Shell Completion
+
+`delta-mux` ships dynamic shell completions for `zsh`, `bash`, and `fish` — completing subcommands, flags, worktree IDs (with name, parent, repo, and tag descriptions for `merge`, `diff`, `fork`, `attach`, `detach`, `unmount`, `archive`, `unarchive`, `open`), attached repository names, presets, and tags directly from local state:
+
+```bash
+# zsh (~/.zshrc)
+source <(delta-mux completion zsh)
+
+# bash (~/.bashrc or ~/.bash_profile)
+source <(delta-mux completion bash)
+
+# fish (save once to completions dir)
+delta-mux completion fish > ~/.config/fish/completions/delta-mux.fish
 ```
 
 ## Configuration (`~/.config/delta-mux/config.toml`)

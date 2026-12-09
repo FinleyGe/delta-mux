@@ -283,6 +283,62 @@ func (s *Store) statePath() string {
 	return filepath.Join(s.dataDir, "state.json")
 }
 
+// LoadNodesReadOnly reads persisted WorktreeNodes from <dataDir>/state.json without creating directories or modifying disk.
+func LoadNodesReadOnly(dataDir string) ([]WorktreeNode, error) {
+	raw, err := os.ReadFile(filepath.Join(dataDir, "state.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read state.json: %w", err)
+	}
+	var sf stateFile
+	if err := json.Unmarshal(raw, &sf); err != nil {
+		return nil, fmt.Errorf("decode state.json: %w", err)
+	}
+	out := make([]WorktreeNode, 0, len(sf.Nodes))
+	for _, n := range sf.Nodes {
+		if n.ID != "" {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+// FindNode looks up a node in nodes by exact ID, exact ThreadID or TabName, or case-insensitive Name (preferring non-archived).
+func FindNode(nodes []WorktreeNode, ref string) (WorktreeNode, bool) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return WorktreeNode{}, false
+	}
+	for _, n := range nodes {
+		if n.ID == ref {
+			return n, true
+		}
+	}
+	for _, n := range nodes {
+		if n.ThreadID == ref || n.TabName == ref {
+			return n, true
+		}
+	}
+	lower := strings.ToLower(ref)
+	var matched *WorktreeNode
+	for i := range nodes {
+		n := &nodes[i]
+		if strings.ToLower(n.Name) == lower {
+			if matched != nil && !n.Archived && matched.Archived {
+				matched = n
+			} else if matched == nil {
+				matched = n
+			}
+		}
+	}
+	if matched != nil {
+		return *matched, true
+	}
+	return WorktreeNode{}, false
+}
+
 func (s *Store) load() error {
 	raw, err := os.ReadFile(s.statePath())
 	if err != nil {

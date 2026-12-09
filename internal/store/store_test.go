@@ -1,6 +1,8 @@
 package store
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -126,5 +128,69 @@ func TestWorktreeNodeMultiRepoHelpers(t *testing.T) {
 	}
 	if got := two.RepoSummary(); got != "agy-delta + delta-mux" {
 		t.Fatalf("2-repo RepoSummary = %q", got)
+	}
+}
+
+func TestLoadNodesReadOnlyAndFindNode(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "nonexistent-data-dir")
+	nodes, err := LoadNodesReadOnly(missingDir)
+	if err != nil {
+		t.Fatalf("LoadNodesReadOnly on missing dir failed: %v", err)
+	}
+	if len(nodes) != 0 {
+		t.Fatalf("expected 0 nodes for missing dir, got %d", len(nodes))
+	}
+	if _, statErr := os.Stat(missingDir); !os.IsNotExist(statErr) {
+		t.Fatalf("LoadNodesReadOnly must not create missing directory, stat err=%v", statErr)
+	}
+
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	archivedOld, err := s.Upsert(WorktreeNode{
+		ID:       "wt_old",
+		Name:     "oauth-pkce",
+		ThreadID: "th_old",
+		TabName:  "repo/oauth-pkce-old",
+		Archived: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeNew, err := s.Upsert(WorktreeNode{
+		ID:       "wt_new",
+		Name:     "OAuth-PKCE",
+		ThreadID: "th_new",
+		TabName:  "repo/OAuth-PKCE",
+		Archived: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := LoadNodesReadOnly(dir)
+	if err != nil {
+		t.Fatalf("LoadNodesReadOnly failed: %v", err)
+	}
+	if len(loaded) != 2 {
+		t.Fatalf("expected 2 loaded nodes, got %d", len(loaded))
+	}
+
+	if got, ok := FindNode(loaded, archivedOld.ID); !ok || got.ID != archivedOld.ID {
+		t.Fatalf("FindNode by ID failed: %+v %v", got, ok)
+	}
+	if got, ok := FindNode(loaded, "th_new"); !ok || got.ID != activeNew.ID {
+		t.Fatalf("FindNode by ThreadID failed: %+v %v", got, ok)
+	}
+	if got, ok := FindNode(loaded, "repo/oauth-pkce-old"); !ok || got.ID != archivedOld.ID {
+		t.Fatalf("FindNode by TabName failed: %+v %v", got, ok)
+	}
+	if got, ok := FindNode(loaded, "oauth-pkce"); !ok || got.ID != activeNew.ID {
+		t.Fatalf("FindNode by case-insensitive Name should prefer non-archived node, got: %+v %v", got, ok)
+	}
+	if _, ok := FindNode(loaded, "   "); ok {
+		t.Fatal("expected empty ref lookup to fail")
 	}
 }
