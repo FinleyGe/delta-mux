@@ -1,4 +1,5 @@
 /bin/
+/dist/
 /delta-mux
 *.test
 .DS_Store

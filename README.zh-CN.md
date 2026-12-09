@@ -1,0 +1,204 @@
+# delta-mux
+
+[English](README.md) | 简体中文
+
+[![CI](https://github.com/FinleyGe/delta-mux/actions/workflows/ci.yml/badge.svg)](https://github.com/FinleyGe/delta-mux/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/FinleyGe/delta-mux)](https://github.com/FinleyGe/delta-mux/releases)
+[![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
+
+轻量级 **Bubbletea TUI + Zellij** [Delta](https://delta.dev) Worktree 管理器 —— 为在终端里并行运行多个 Coding Agent（`agy`、`claude`、`codex` 或原生 shell）打造，支持独立时间线与多仓库联合开发。
+
+![delta-mux demo](docs/demo.gif)
+
+灵感来自 Delta 的侧边栏，并严格遵循一条原则：**侧边栏中的每一个条目，都是一个独立的 Delta Worktree 时间线**（`#t=<timeline>`），由后台守护进程托管本地挂载，并在专属 Zellij Tab 中原生运行你的 Agent 或 Shell。
+
+## 核心特性
+
+- **1 条目 = 1 独立 Delta Worktree**：无论是根工作区还是 Fork 出来的子任务（`delta thread fork --subthread`，绝不使用 `--shared-worktrees`），每个条目都拥有独立的时间线与本地挂载目录，并行开发互不串改。
+- **零记忆成本的多项目（Multi-Repo）Worktree**：一个任务可以同时挂载多个仓库（创建时 `n` 多选，或随时按 `P` 动态挂载/卸载）。在 Tab 内直接 `cd <仓库名>` 即可秒切目录（Tab 级 `CDPATH`）；直接运行 `agy` / `claude` 会通过 shim 自动为其余挂载仓库注入 `--add-dir`（增删仓库实时生效）；也可以在 TUI 中按 `P` → `Enter` 直接在目标项目目录中打开分屏 Pane。
+- **类 Delta 分层可折叠侧边栏**：支持按 **Tag**（`Feat`、`Perf`、`Untagged`）或 **Repo** 分组（`g` 切换），支持分层级导航（`j/k` 同级移动，`h/l` 进入/返回父子层级）、实时多仓库 Git 变更状态以及模糊搜索（`/`）。
+- **可配置的 Agent 预设与自动 Fork Handoff**：在 `~/.config/delta-mux/config.toml` 中自定义启动预设（`agy`、`claude`、`codex`、`shell` 或任意脚本）及仓库级默认配置。Fork 子工作区时自动生成 `handoff.md`（包含父线程摘要、`git diff --stat` 与子任务提示词），并通过 `$WT_HANDOFF_FILE` 传递给 Agent。
+- **合并前彩色 Diff 预览与冲突自动交接**：按 `d` 在 TUI 内直接预览 `delta worktree diff --merge` 彩色差异；按 `m` 合并回父工作区，若出现冲突会自动将现成的冲突解决提示词复制到剪贴板（`pbcopy`）并跳转到父工作区 Tab。
+- **安全归档与卸载（绝不删历史）**：按 `a` 归档时自动关闭 Zellij Tab、优雅卸载挂载（发送 `SIGTERM` 确保本地变更先上传同步），并归档 Delta 线程，完整保留历史记录，随时可用 `u` 恢复。
+
+## 环境要求
+
+- [Delta CLI](https://delta.dev)（`PATH` 中存在 `delta` 或 `/Applications/Delta.app/Contents/MacOS/delta`）
+- [Zellij](https://zellij.dev)（`brew install zellij`）
+- Go 1.24+（仅在通过 `go install` 或源码编译时需要）
+
+## 安装
+
+### Homebrew（macOS / Linux）
+
+```bash
+brew install FinleyGe/tap/delta-mux
+delta-mux doctor
+```
+
+### GitHub Releases 预编译二进制
+
+前往 [Releases](https://github.com/FinleyGe/delta-mux/releases) 页面下载对应平台的压缩包（macOS / Linux，`arm64` / `amd64`），解压并将 `delta-mux` 放入 `PATH`，运行 `delta-mux doctor` 检查环境。
+
+### Go Install
+
+```bash
+go install github.com/FinleyGe/delta-mux/cmd/delta-mux@latest
+delta-mux doctor
+```
+
+### 从源码编译
+
+```bash
+git clone https://github.com/FinleyGe/delta-mux.git
+cd delta-mux
+make install
+delta-mux doctor
+```
+
+## 快速开始
+
+```bash
+# 启动或附着到 delta-mux 的 Zellij 会话（若已在 Zellij 内则直接打开 TUI）
+delta-mux
+```
+
+### TUI 快捷键
+
+| 快捷键 | 功能 |
+| --- | --- |
+| `j` / `k` / `↑` / `↓` | 在当前层级内上下移动（分组、根工作区或子工作区） |
+| `h` / `l` / `←` / `→` | 返回父级（或折叠分组）/ 展开并进入子级 |
+| `Enter` | 聚焦/打开所选工作区的 Zellij Tab（或展开/折叠分组） |
+| `n` | 新建根工作区（支持同时勾选多个仓库） |
+| `f` | Fork 当前工作区为独立子工作区，并自动生成 `handoff.md` |
+| `P` | 管理/切换已挂载项目（`Enter` 打开项目分屏 Pane，`d` 卸载，`Tab` 挂载新项目） |
+| `d` | 预览合并 Diff（子工作区 → 父工作区）或本地 Git Diff（根工作区） |
+| `m` | 将子工作区合并回父工作区（有冲突时自动复制冲突解决提示词） |
+| `x` / `u` | 仅卸载本地挂载并关闭 Tab（不归档）/ 恢复已归档工作区 |
+| `a` | 归档并优雅卸载（完整保留 Delta 历史） |
+| `p` | 切换所选工作区的启动预设 |
+| `o` | 在 Delta Desktop 中打开对应线程 |
+| `t` | 编辑工作区 Tag / 分组 |
+| `g` | 切换分组方式（`Tag` ↔ `Repo`） |
+| `/` | 模糊过滤工作区 |
+| `H` | 切换显示/隐藏已归档工作区 |
+| `r` | 手动同步并刷新状态 |
+| `s` / `,` | 打开设置弹窗（修改默认预设、启动命令与明暗主题） |
+| `?` | 查看完整快捷键帮助 |
+| `q` / `Esc` | 关闭 TUI |
+
+### Zellij 会话内呼出侧边栏
+
+在 `delta-mux` 的 Zellij 会话中，随时按 `Ctrl+\`（macOS 和 Linux 开箱即用）即可呼出悬浮侧边栏，也可以直接在任意终端窗格运行 `delta-mux`。其余可选全局快捷键（`Alt+w`、`Alt+[` / `Alt+]`、`Alt+g`）定义在 `~/.config/delta-mux/zellij.kdl`，可在配置文件的 `[zellij_keybindings]` 中自定义后运行 `delta-mux config sync-zellij` 重新生成。
+
+## 常用 CLI 命令
+
+```bash
+delta-mux                                                     # 启动/附着 Zellij 会话（会话内则直接打开 TUI）
+delta-mux new --repo ~/code/my-api --repo ~/code/my-web --name oauth-pkce --tag Feat
+delta-mux fork oauth-pkce --name pkce-tests --prompt "补充 RFC 7636 边界测试"
+delta-mux attach oauth-pkce --repo ~/code/my-sdk              # 向已有工作区动态挂载额外仓库
+delta-mux detach oauth-pkce my-sdk                            # 卸载非主仓库
+delta-mux ls [--all] [--json]                                 # 查看所有工作区与挂载状态
+delta-mux diff pkce-tests                                     # 预览合并或本地 Diff
+delta-mux merge pkce-tests                                    # 合并子工作区到父工作区
+delta-mux unmount oauth-pkce                                  # 停止挂载并关闭 Tab（保持 Delta 线程活跃）
+delta-mux archive oauth-pkce                                  # 优雅卸载并归档线程
+delta-mux unarchive oauth-pkce                                # 恢复已归档工作区并重新挂载
+delta-mux open oauth-pkce                                     # 在 Delta Desktop 中打开线程
+delta-mux adopt <thread-id> [--name <name>] [--tag <tag>]     # 接管已有的 Delta 线程
+delta-mux doctor                                              # 检查 delta、zellij、配置与守护进程状态
+```
+
+## 配置（`~/.config/delta-mux/config.toml`）
+
+在 TUI 中按 `s`（或 `,`）可直接修改默认预设、各预设启动命令及主题；也可以通过 `delta-mux config show` / `delta-mux config edit` / `delta-mux config init` 管理：
+
+```toml
+mux = "zellij"
+zellij_session = "delta-mux"
+default_preset = "agy"
+
+[[repos]]
+name = "my-api"
+path = "~/code/my-api"
+default_preset = "agy"
+default_tag = "Feat"
+
+[[repos]]
+name = "my-web"
+path = "~/code/my-web"
+default_preset = "claude"
+default_tag = "Feat"
+
+[presets.agy]
+description = "Antigravity CLI"
+command = "agy"
+fork_command = 'agy -i "Please read $WT_HANDOFF_FILE and continue the subtask described there."'
+
+[presets.claude]
+description = "Claude Code CLI"
+command = "claude"
+fork_command = 'claude "Read $WT_HANDOFF_FILE and continue the subtask described there."'
+
+[presets.shell]
+description = "Interactive Login Shell"
+command = ""
+fork_command = ""
+
+# 所有 TUI 快捷键均可自定义（运行 `delta-mux config show` 查看全部键位）：
+[keybindings]
+focus = ["enter"]
+unmount = ["x"]
+settings = ["s", ","]
+help = ["?"]
+
+# 可选全局 Zellij 快捷键（修改后运行 `delta-mux config sync-zellij` 重新生成 zellij.kdl）：
+[zellij_keybindings]
+toggle_tui = ['Ctrl \', "Alt w"]
+prev_tab = ["Alt ["]
+next_tab = ["Alt ]"]
+unlock_mode = ["Alt g"]
+```
+
+## 环境变量与 `agy-delta` 协同
+
+每个启动的工作区 Tab 都会自动注入以下环境变量（同时显式清理 `DELTA_CURRENT_THREAD_ID`、`DELTA_CLI_INTEGRATION`、`DELTA_THREAD_TITLE` 避免污染）：
+
+| 变量名 | 说明 |
+| --- | --- |
+| `WT_DIR` | 当前工作区的主仓库本地挂载目录 |
+| `WT_DIRS` | 当前工作区所有已挂载仓库目录（冒号分隔） |
+| `WT_EXTRA_DIRS` | 除主仓库外其余挂载仓库目录（冒号分隔） |
+| `WT_REPOS` | 所有已挂载仓库名称（逗号分隔） |
+| `WT_ADD_DIR_ARGS` | 其余挂载仓库对应的 `--add-dir '...'` 参数串 |
+| `DELTA_MUX_DIRS_FILE` | 实时更新的挂载目录清单文件，供 Tab 内 `agy` / `claude` shim 动态读取 |
+| `WT_THREAD_ID` | 当前工作区关联的 Delta 线程 ID |
+| `WT_WORKTREE_REF` | Delta Worktree 引用（`<worktree>#t=<timeline>`） |
+| `WT_REPO` | 主仓库显示名称 |
+| `WT_NAME` | 工作区 / 线程显示名称 |
+| `WT_TAG` | 侧边栏分组标签 |
+| `WT_PARENT_THREAD_ID` | 父工作区 Delta 线程 ID（仅 Fork 子工作区） |
+| `WT_PARENT_DIR` | 父工作区本地挂载目录（仅 Fork 子工作区） |
+| `WT_HANDOFF_FILE` | 自动生成的 `handoff.md` 路径（仅 Fork 子工作区） |
+| `DELTA_MUX_NODE_ID` | `delta-mux` 内部节点 ID |
+| `DELTA_MUX_MANAGED_MOUNT` | 固定为 `"1"` —— 标识当前 Tab 的 `delta thread mount` 已由 `delta-mux` 托管 |
+
+### 与 `agy-delta` 的分工配合
+
+`delta-mux` 与 `agy-delta` 拥有清晰的外层 / 内层边界：
+
+- **`delta-mux`（外层）**：负责独立的 Worktree 时间线（`#t=<timeline>`）、常驻 `delta thread mount` 进程托管以及 Zellij Tab 调度。
+- **`agy-delta`（内层）**：负责在运行中的 `agy` 会话内同步 Antigravity ↔ Delta 对话记录。
+
+当在 `delta-mux` 的 Tab 中运行已安装 `agy-delta` 的 `agy` 时，`agy-delta` 会读取 `WT_THREAD_ID` 和 `DELTA_MUX_MANAGED_MOUNT=1`，直接附着到当前 Delta 线程并跳过重复挂载。
+
+## 录制演示 GIF
+
+仓库内已附带完全脱敏、隔离环境的 [VHS](https://github.com/charmbracelet/vhs) 录制脚本 [`demo/demo.tape`](demo/demo.tape)。脚本使用临时演示仓库（`demo-api`、`demo-web`、`demo-sdk`）和模拟的 `delta` CLI，绝不会触碰或暴露你的真实 Delta 线程与项目：
+
+```bash
+brew install vhs
+make demo   # 自动渲染生成 docs/demo.gif
+```

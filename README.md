@@ -1,28 +1,57 @@
 # delta-mux
 
-A lightweight **Bubbletea TUI + Zellij** Delta worktree manager.
+English | [简体中文](README.zh-CN.md)
 
-Inspired by Delta's threads sidebar, with one strict rule: **every sidebar item is its own independent Delta worktree** (isolated `#t=<timeline>`), mounted locally by a background supervisor daemon and opened as a dedicated Zellij terminal tab where `agy`, `claude`, `codex`, or your shell run natively in that worktree directory.
+[![CI](https://github.com/FinleyGe/delta-mux/actions/workflows/ci.yml/badge.svg)](https://github.com/FinleyGe/delta-mux/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/FinleyGe/delta-mux)](https://github.com/FinleyGe/delta-mux/releases)
+[![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
+
+A lightweight **Bubbletea TUI + Zellij** worktree manager for [Delta](https://delta.dev) — built for running parallel coding agents (`agy`, `claude`, `codex`, or your shell) in isolated, multi-repo worktrees.
+
+![delta-mux demo](docs/demo.gif)
+
+Inspired by Delta's threads sidebar, with one strict rule: **every sidebar item is its own independent Delta worktree timeline** (`#t=<timeline>`), mounted locally by a background supervisor daemon and opened in a dedicated Zellij tab.
 
 ## Features
 
 - **1 Item = 1 Isolated Delta Worktree**: Root worktrees and forked subtrees (`delta thread fork --subthread`, never `--shared-worktrees`) each get their own isolated timeline and mounted checkout.
-- **Delta-Style Collapsible Tree Sidebar**: Grouped by **Tag** (`Feat`, `Perf`, `Untagged`) or **Repo** (toggle with `g`), with parent → child indentation, live git dirty indicators, and fuzzy filtering (`/`).
-- **Zero Keybind Conflicts in Agents**: Launches Zellij with a dedicated `default_mode "locked"` config (`~/.config/delta-mux/zellij.kdl`) so `Ctrl+p/o/b/t/g` pass straight through to `agy`, `claude`, and `vim`.
-- **Configurable Agent Presets & Auto Fork Handoff**: Define presets (`agy`, `claude`, `shell`, custom scripts) and per-repo overrides in `~/.config/delta-mux/config.toml`. Forking automatically generates a `handoff.md` (parent thread summary + `git diff --stat` + subtask prompt) exposed via `$WT_HANDOFF_FILE`.
-- **Diff Preview & Merge with Conflict Handoff**: Preview merges with `delta worktree diff --merge` inside a scrollable colored diff viewer (`d`), merge into parent (`m`), and on conflicts automatically copy a ready-to-paste conflict prompt to your clipboard (`pbcopy`) and jump straight to the parent tab.
-- **Multi-Project Worktrees with Zero Memorization**: Attach multiple repositories to one thread (in `n` or `P`). Inside any tab, jump between mounted repos with plain `cd <repo>` (tab-local `CDPATH`), run `agy` / `claude` directly to auto-inject `--add-dir` for all other attached repos (live-updated on attach/detach), or press `P` → `Enter` in the TUI to open a tiled Zellij pane directly in that project.
+- **Multi-Project Worktrees with Zero Memorization**: Attach multiple repositories to a single thread (in `n` or `P`). Inside any tab, jump between mounted repos with plain `cd <repo>` (tab-local `CDPATH`), run `agy` / `claude` directly to auto-inject `--add-dir` for all other attached repos (live-updated on attach/detach), or press `P` → `Enter` in the TUI to open a tiled Zellij pane directly in that project.
+- **Hierarchical Collapsible Tree Sidebar**: Grouped by **Tag** (`Feat`, `Perf`, `Untagged`) or **Repo** (toggle with `g`), with parent → child hierarchy navigation (`j/k` within the current level, `h/l` across parent/child levels), live multi-repo git dirty indicators, and fuzzy filtering (`/`).
+- **Configurable Agent Presets & Auto Fork Handoff**: Define presets (`agy`, `claude`, `codex`, `shell`, or custom scripts) and per-repo defaults in `~/.config/delta-mux/config.toml`. Forking automatically generates a `handoff.md` (parent thread summary + `git diff --stat` + subtask prompt) exposed via `$WT_HANDOFF_FILE`.
+- **Diff Preview & Merge with Conflict Handoff**: Preview merges with `delta worktree diff --merge` inside a scrollable colored diff viewer (`d`), merge into parent (`m`), and on conflicts automatically copy a ready-to-paste conflict resolution prompt to your clipboard (`pbcopy`) and jump straight to the parent tab.
 - **Safe Archive & Unmount (No Delete)**: Archiving (`a`) closes the Zellij tab, gracefully unmounts (`SIGTERM` so pending edits upload), and archives the Delta thread while preserving full history.
 
 ## Requirements
 
 - [Delta CLI](https://delta.dev) (`delta` on `PATH` or `/Applications/Delta.app/Contents/MacOS/delta`)
 - [Zellij](https://zellij.dev) (`brew install zellij`)
-- Go 1.24+ (to build from source)
+- Go 1.24+ (only if installing with `go install` or building from source)
 
 ## Install
 
+### Homebrew (macOS & Linux)
+
 ```bash
+brew install FinleyGe/tap/delta-mux
+delta-mux doctor
+```
+
+### GitHub Releases
+
+Download a prebuilt archive for macOS (`arm64` / `amd64`) or Linux (`arm64` / `amd64`) from the [Releases](https://github.com/FinleyGe/delta-mux/releases) page, extract `delta-mux` onto your `PATH`, and run `delta-mux doctor`.
+
+### Go Install
+
+```bash
+go install github.com/FinleyGe/delta-mux/cmd/delta-mux@latest
+delta-mux doctor
+```
+
+### Build from Source
+
+```bash
+git clone https://github.com/FinleyGe/delta-mux.git
+cd delta-mux
 make install
 delta-mux doctor
 ```
@@ -30,19 +59,9 @@ delta-mux doctor
 ## Quick Start
 
 ```bash
-# Start or attach the delta-mux Zellij session
+# Start or attach the delta-mux Zellij session (or open the TUI if already inside Zellij)
 delta-mux
 ```
-
-Inside the Zellij session (running in Ghostty / any terminal):
-
-| Shortcut | Action |
-| --- | --- |
-| `Alt+w` or `Ctrl+\` | Open the floating `delta-mux` sidebar TUI |
-| `Alt+[` / `Alt+]` | Switch to previous / next worktree tab |
-| `Alt+g` | Temporarily unlock Zellij `normal` mode (`Esc` returns to `locked`) |
-
-> **Ghostty on macOS tip**: add `macos-option-as-alt = true` (or `left`) to `~/.config/ghostty/config` so `Option+w` / `Option+[` / `Option+]` send `Alt`. `Ctrl+\` always works out of the box too.
 
 ### Inside the `delta-mux` TUI
 
@@ -51,27 +70,50 @@ Inside the Zellij session (running in Ghostty / any terminal):
 | `j` / `k` / `↑` / `↓` | Move up / down within the current hierarchy level (groups, root worktrees, or child worktrees) |
 | `h` / `l` / `←` / `→` | Go up to parent level (or collapse group) / expand & enter child level |
 | `Enter` | Focus/open the selected worktree's Zellij tab (or toggle group) |
-| `x` / `u` | Unmount selected worktree & close tab without archiving (or unarchive when archived) |
-| `n` | Create a new root worktree |
+| `n` | Create a new root worktree (supports selecting multiple repositories) |
 | `f` | Fork selected worktree into an isolated child + generate `handoff.md` |
+| `P` | Manage / switch attached projects (`Enter` opens a project pane, `d` detaches, `Tab` attaches) |
 | `d` | Preview merge diff (`child → parent`) or local git diff (`root`) |
 | `m` | Merge forked child into parent (copies conflict prompt on conflicts) |
+| `x` / `u` | Unmount selected worktree & close tab without archiving (or unarchive when archived) |
 | `a` | Archive & unmount (preserves Delta history) |
 | `p` | Switch startup preset for the selected worktree |
-| `P` | Manage / switch attached projects (`Enter` opens a project pane, `d` detaches, `Tab` attaches) |
-| `s` / `,` | Open Settings modal (edit default preset, startup shell commands, theme) |
-| `?` | Show full keyboard shortcuts reference (TUI + Zellij global) |
 | `o` | Open worktree thread in Delta Desktop |
 | `t` | Edit worktree tag/group |
 | `g` | Toggle grouping (`Tag` ↔ `Repo`) |
 | `/` | Filter worktrees |
 | `H` | Toggle showing archived worktrees |
 | `r` | Sync & refresh status |
+| `s` / `,` | Open Settings modal (edit default preset, startup commands, theme) |
+| `?` | Show full keyboard shortcuts reference |
 | `q` / `Esc` | Close TUI |
+
+### Session Shortcuts (Zellij)
+
+When running inside the `delta-mux` Zellij session, you can open the sidebar TUI at any time with `Ctrl+\` (works out of the box on macOS and Linux) or run `delta-mux` in any pane. Optional tab/mode shortcuts (`Alt+w`, `Alt+[` / `Alt+]`, `Alt+g`) are also configured in `~/.config/delta-mux/zellij.kdl` and can be customized under `[zellij_keybindings]` followed by `delta-mux config sync-zellij`.
+
+## CLI Reference
+
+```bash
+delta-mux                                                     # Start/attach Zellij session (or open TUI inside Zellij)
+delta-mux new --repo ~/code/my-api --repo ~/code/my-web --name oauth-pkce --tag Feat
+delta-mux fork oauth-pkce --name pkce-tests --prompt "Add RFC 7636 edge-case tests"
+delta-mux attach oauth-pkce --repo ~/code/my-sdk              # Attach another repo to an existing worktree
+delta-mux detach oauth-pkce my-sdk                            # Detach a non-primary repo
+delta-mux ls [--all] [--json]                                 # List tracked worktrees and mount status
+delta-mux diff pkce-tests                                     # Preview merge diff or local git diff
+delta-mux merge pkce-tests                                    # Merge child worktree into parent
+delta-mux unmount oauth-pkce                                  # Stop mount & close tab (keep Delta thread active)
+delta-mux archive oauth-pkce                                  # Gracefully unmount & archive thread
+delta-mux unarchive oauth-pkce                                # Restore archived worktree & remount
+delta-mux open oauth-pkce                                     # Open thread in Delta Desktop
+delta-mux adopt <thread-id> [--name <name>] [--tag <tag>]     # Import an existing Delta thread
+delta-mux doctor                                              # Check delta, zellij, config, and daemon health
+```
 
 ## Configuration (`~/.config/delta-mux/config.toml`)
 
-Press `s` (or `,`) inside the TUI to edit default preset, per-preset startup shell commands, and theme directly, or run `delta-mux config show` / `delta-mux config edit` / `delta-mux config init`:
+Press `s` (or `,`) inside the TUI to edit the default preset, per-preset startup commands, and theme, or run `delta-mux config show` / `delta-mux config edit` / `delta-mux config init`:
 
 ```toml
 mux = "zellij"
@@ -79,9 +121,15 @@ zellij_session = "delta-mux"
 default_preset = "agy"
 
 [[repos]]
-name = "FastGPT"
-path = "/Volumes/Code/FastGPT"
+name = "my-api"
+path = "~/code/my-api"
 default_preset = "agy"
+default_tag = "Feat"
+
+[[repos]]
+name = "my-web"
+path = "~/code/my-web"
+default_preset = "claude"
 default_tag = "Feat"
 
 [presets.agy]
@@ -99,17 +147,16 @@ description = "Interactive Login Shell"
 command = ""
 fork_command = ""
 
-# All TUI shortcuts are customizable (supports single or multiple keys):
+# All TUI shortcuts are customizable (run `delta-mux config show` to inspect all keys):
 [keybindings]
 focus = ["enter"]
 unmount = ["x"]
 settings = ["s", ","]
 help = ["?"]
-# ... (run `delta-mux config show` to see all 21 keys)
 
-# Global Zellij shortcuts (run `delta-mux config sync-zellij` to regenerate zellij.kdl):
+# Optional global Zellij shortcuts (run `delta-mux config sync-zellij` to regenerate zellij.kdl):
 [zellij_keybindings]
-toggle_tui = ["Alt w", 'Ctrl \']
+toggle_tui = ['Ctrl \', "Alt w"]
 prev_tab = ["Alt ["]
 next_tab = ["Alt ]"]
 unlock_mode = ["Alt g"]
@@ -146,3 +193,12 @@ Every spawned worktree tab receives these environment variables (while `DELTA_CU
 - **`agy-delta` (inner)**: owns Antigravity ↔ Delta conversation recording inside a running `agy` session.
 
 When `agy` runs inside a `delta-mux` tab with `agy-delta` installed, `agy-delta` reads `WT_THREAD_ID` and `DELTA_MUX_MANAGED_MOUNT=1` to attach to the existing Delta thread and skip spawning a duplicate `delta thread mount`.
+
+## Recording the Demo GIF
+
+A self-contained, sanitized [VHS](https://github.com/charmbracelet/vhs) script is included under [`demo/`](demo/demo.tape). It uses temporary demo repositories (`demo-api`, `demo-web`, `demo-sdk`) and a mock `delta` CLI so recording never touches or exposes your real Delta threads:
+
+```bash
+brew install vhs
+make demo   # renders docs/demo.gif
+```

@@ -1,0 +1,69 @@
+version: 2
+
+project_name: delta-mux
+
+builds:
+  - id: delta-mux
+    main: ./cmd/delta-mux
+    binary: delta-mux
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - arm64
+      - amd64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - README.zh-CN.md
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+homebrew_casks:
+  - name: delta-mux
+    binaries:
+      - delta-mux
+    directory: Casks
+    homepage: https://github.com/FinleyGe/delta-mux
+    description: Bubbletea TUI + Zellij worktree manager for Delta
+    commit_author:
+      name: goreleaserbot
+      email: bot@goreleaser.com
+    commit_msg_template: "Brew cask update for {{ .ProjectName }} version {{ .Tag }}"
+    repository:
+      owner: FinleyGe
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    # Skip tap upload gracefully when HOMEBREW_TAP_GITHUB_TOKEN is not configured yet,
+    # or on prerelease tags (auto).
+    skip_upload: "{{ if not .Env.HOMEBREW_TAP_GITHUB_TOKEN }}true{{ else }}auto{{ end }}"
+    dependencies:
+      - formula: zellij
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/delta-mux"]
+          end
+    caveats: |
+      delta-mux requires the Delta CLI (https://delta.dev) in addition to Zellij.
+      Run `delta-mux doctor` to verify your setup, then `delta-mux` to start.
