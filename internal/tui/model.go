@@ -59,12 +59,14 @@ type Model struct {
 	mergeResult daemon.MergeResponse
 	copiedClip  bool
 
-	busy      bool
-	busyLabel string
-	spinner   spinner.Model
-	toast     string
-	toastErr  bool
-	toastSeq  int
+	busy           bool
+	busyLabel      string
+	loadErr        string
+	syncPollActive bool
+	spinner        spinner.Model
+	toast          string
+	toastErr       bool
+	toastSeq       int
 }
 
 type stateLoadedMsg struct {
@@ -98,6 +100,8 @@ type configSavedMsg struct {
 type clearToastMsg struct {
 	seq int
 }
+
+type bgSyncPollMsg struct{}
 
 // New constructs a new TUI Model.
 func New(opts Options) Model {
@@ -157,7 +161,7 @@ func (m Model) fetchStateCmd() tea.Cmd {
 		if c == nil {
 			return stateLoadedMsg{err: fmt.Errorf("daemon client not initialized")}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		var snap daemon.StateSnapshot
 		err := c.GetJSON(ctx, "/api/state", &snap)
@@ -270,11 +274,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		m.busyLabel = ""
 		if msg.err != nil {
+			if len(m.rows) == 0 {
+				m.loadErr = msg.err.Error()
+			}
 			return m, m.setToast(msg.err.Error(), true)
 		}
+		m.loadErr = ""
 		m.state = msg.state
 		m.rebuildRows("")
+		if msg.state.Syncing && !m.syncPollActive {
+			m.syncPollActive = true
+			return m, tea.Tick(1500*time.Millisecond, func(time.Time) tea.Msg {
+				return bgSyncPollMsg{}
+			})
+		}
 		return m, nil
+
+	case bgSyncPollMsg:
+		m.syncPollActive = false
+		if m.busy || m.modal != modalNone {
+			return m, nil
+		}
+		return m, m.fetchStateCmd()
 
 	case actionDoneMsg:
 		m.busy = false
@@ -1249,6 +1270,8 @@ func (m Model) View() string {
 		headerRight = m.spinner.View() + " " + styleBadge.Render(m.busyLabel)
 	} else if m.toast != "" && !m.toastErr {
 		headerRight = styleSuccess.Render("✓ " + m.toast)
+	} else if m.state.Syncing {
+		headerRight = m.spinner.View() + " " + styleMuted.Render("Syncing Delta...")
 	}
 	gap := w - lipgloss.Width(headerLeft) - lipgloss.Width(headerRight) - 2
 	if gap < 1 {
@@ -1319,9 +1342,31 @@ func (m Model) renderTreePane(paneW, paneH int) string {
 	}
 
 	if len(m.rows) == 0 {
-		empty := "\n" + styleMuted.Render("  No worktrees yet.") + "\n\n" +
-			"  Press " + styleKeyHint.Render("n") + styleMuted.Render(" to create a root worktree,\n") +
-			"  " + styleKeyHint.Render("r") + styleMuted.Render(" to sync existing worktrees from Delta,\n  or run `delta-mux adopt <thread-id>`.")
+		var empty string
+		switch {
+		case m.busy:
+			label := strings.TrimSpace(m.busyLabel)
+			if label == "" {
+				label = "Loading worktrees..."
+			}
+			empty = "\n  " + m.spinner.View() + " " + styleMuted.Render(label)
+		case m.loadErr != "":
+			errText := strings.ReplaceAll(strings.TrimSpace(m.loadErr), "\n", " ")
+			empty = "\n" +
+				styleError.Render("  Failed to load worktrees.") + "\n\n" +
+				styleMuted.Render("  "+padOrTrim(errText, max(20, innerW-2))) + "\n\n" +
+				"  Press " + styleKeyHint.Render("r") + styleMuted.Render(" to retry.")
+		case strings.TrimSpace(m.filterInput.Value()) != "":
+			empty = "\n" +
+				styleMuted.Render("  No matching worktrees.") + "\n\n" +
+				"  Press " + styleKeyHint.Render("Esc") + styleMuted.Render(" to clear filter.")
+		default:
+			empty = "\n" +
+				styleMuted.Render("  No worktrees yet.") + "\n\n" +
+				"  Press " + styleKeyHint.Render("n") + styleMuted.Render(" to create a root worktree,") + "\n" +
+				"  " + styleKeyHint.Render("r") + styleMuted.Render(" to sync existing worktrees from Delta,") + "\n" +
+				styleMuted.Render("  or run `delta-mux adopt <thread-id>`.")
+		}
 		return stylePaneFocused.Width(paneW).Height(paneH).Render(empty)
 	}
 

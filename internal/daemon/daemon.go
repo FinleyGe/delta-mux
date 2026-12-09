@@ -32,14 +32,23 @@ type Server struct {
 	Delta   *delta.Client
 	Mux     mux.MuxDriver
 
-	mu            sync.RWMutex
-	mounts        map[string]*delta.MountProcess
-	mountErrs     map[string]string
-	repoCache     []RepoSuggestion
-	repoCacheTime time.Time
+	mu                  sync.RWMutex
+	mounts              map[string]*delta.MountProcess
+	mountErrs           map[string]string
+	discoveredRepos     []RepoSuggestion
+	discoveredReposTime time.Time
 
-	syncMu       sync.Mutex
-	lastSyncTime time.Time
+	syncMu              sync.Mutex
+	treeChecked         map[string]bool
+	parentThreadByChild map[string]string
+
+	syncStateMu     sync.Mutex
+	baseCtx         context.Context
+	syncRunning     bool
+	bgSyncQueued    bool
+	lastSyncTime    time.Time
+	initialSyncDone bool
+	initialSyncCh   chan struct{}
 
 	httpServer *http.Server
 	listener   net.Listener
@@ -49,15 +58,73 @@ type Server struct {
 // NewServer constructs a daemon Server.
 func NewServer(version string, st *store.Store, cfg config.Config, deltaClient *delta.Client, drv mux.MuxDriver) *Server {
 	return &Server{
-		Version:    version,
-		Store:      st,
-		Config:     cfg,
-		Delta:      deltaClient,
-		Mux:        drv,
-		mounts:     make(map[string]*delta.MountProcess),
-		mountErrs:  make(map[string]string),
-		shutdownCh: make(chan struct{}),
+		Version:             version,
+		Store:               st,
+		Config:              cfg,
+		Delta:               deltaClient,
+		Mux:                 drv,
+		mounts:              make(map[string]*delta.MountProcess),
+		mountErrs:           make(map[string]string),
+		treeChecked:         make(map[string]bool),
+		parentThreadByChild: make(map[string]string),
+		initialSyncCh:       make(chan struct{}),
+		shutdownCh:          make(chan struct{}),
 	}
+}
+
+func (s *Server) markInitialSyncDone() {
+	s.syncStateMu.Lock()
+	if !s.initialSyncDone {
+		s.initialSyncDone = true
+		if s.initialSyncCh != nil {
+			close(s.initialSyncCh)
+		}
+	}
+	s.syncStateMu.Unlock()
+}
+
+func (s *Server) isInitialSyncDone() bool {
+	s.syncStateMu.Lock()
+	done := s.initialSyncDone
+	s.syncStateMu.Unlock()
+	return done
+}
+
+func (s *Server) isSyncRunning() bool {
+	s.syncStateMu.Lock()
+	running := s.syncRunning || s.bgSyncQueued
+	s.syncStateMu.Unlock()
+	return running
+}
+
+func (s *Server) triggerBackgroundSync() {
+	if s.Delta == nil {
+		return
+	}
+	s.syncStateMu.Lock()
+	if s.syncRunning || s.bgSyncQueued || (!s.lastSyncTime.IsZero() && time.Since(s.lastSyncTime) < 30*time.Second) {
+		s.syncStateMu.Unlock()
+		return
+	}
+	s.bgSyncQueued = true
+	parentCtx := s.baseCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	s.syncStateMu.Unlock()
+
+	go func() {
+		defer func() {
+			s.syncStateMu.Lock()
+			s.bgSyncQueued = false
+			s.syncStateMu.Unlock()
+		}()
+		bgCtx, cancel := context.WithTimeout(parentCtx, 20*time.Second)
+		defer cancel()
+		if _, err := s.syncFromDelta(bgCtx, false); err != nil {
+			log.Printf("background delta sync: %v", err)
+		}
+	}()
 }
 
 // Serve binds the Unix socket, starts background remounting of active nodes, and blocks until ctx is cancelled or shutdown is requested.
@@ -84,10 +151,15 @@ func (s *Server) Serve(ctx context.Context) error {
 		Handler: s.routes(),
 	}
 
+	s.syncStateMu.Lock()
+	s.baseCtx = ctx
+	s.syncStateMu.Unlock()
+
 	log.Printf("delta-mux daemon started pid=%d api=v%d data=%s", myPID, DaemonAPIVersion, dataDir)
 	go s.remountActiveNodes(ctx)
 	go func() {
-		sCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer s.markInitialSyncDone()
+		sCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		if _, err := s.syncFromDelta(sCtx, true); err != nil {
 			log.Printf("initial delta sync: %v", err)
@@ -241,11 +313,34 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	syncCtx, syncCancel := context.WithTimeout(ctx, 10*time.Second)
-	if _, err := s.syncFromDelta(syncCtx, false); err != nil {
-		log.Printf("delta sync during /api/state: %v", err)
+	nodes := s.Store.List(true)
+	if s.Delta != nil {
+		if len(nodes) == 0 && !s.isInitialSyncDone() {
+			s.syncStateMu.Lock()
+			ch := s.initialSyncCh
+			served := s.baseCtx != nil
+			s.syncStateMu.Unlock()
+			if served && ch != nil {
+				waitTimer := time.NewTimer(8 * time.Second)
+				select {
+				case <-ch:
+				case <-ctx.Done():
+				case <-waitTimer.C:
+				}
+				waitTimer.Stop()
+			} else {
+				syncCtx, syncCancel := context.WithTimeout(ctx, 8*time.Second)
+				if _, err := s.syncFromDelta(syncCtx, false); err != nil {
+					log.Printf("delta sync during /api/state: %v", err)
+				}
+				syncCancel()
+				s.markInitialSyncDone()
+			}
+			nodes = s.Store.List(true)
+		} else {
+			s.triggerBackgroundSync()
+		}
 	}
-	syncCancel()
 
 	openTabs := map[string]bool{}
 	if s.Mux != nil {
@@ -258,7 +353,6 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}
 
-	nodes := s.Store.List(true)
 	views := make([]NodeView, len(nodes))
 	var wg sync.WaitGroup
 	for i, n := range nodes {
@@ -308,6 +402,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		ZellijKeybindings: cfg.ZellijKeybindings.WithDefaults(),
 		Repos:             s.discoverRepos(ctx, cfg),
 		Nodes:             views,
+		Syncing:           s.isSyncRunning(),
 	})
 }
 
@@ -1820,15 +1915,48 @@ func (s *Server) resolveWorktreeRef(ctx context.Context, node store.WorktreeNode
 	return ""
 }
 
-func (s *Server) discoverRepos(ctx context.Context, cfg config.Config) []RepoSuggestion {
-	s.mu.RLock()
-	if time.Since(s.repoCacheTime) < 30*time.Second && len(s.repoCache) > 0 {
-		cached := append([]RepoSuggestion(nil), s.repoCache...)
-		s.mu.RUnlock()
-		return cached
+func extractDiscoveredRepos(wl delta.WorktreeListResult) []RepoSuggestion {
+	seen := map[string]bool{}
+	discovered := make([]RepoSuggestion, 0, 8)
+	addRepo := func(p, name string) {
+		p = filepath.Clean(p)
+		if p == "" || seen[p] || strings.Contains(p, "/.delta/worktrees/") || strings.Contains(p, "/.claude/worktrees/") {
+			return
+		}
+		if _, err := os.Stat(filepath.Join(p, ".git")); err != nil {
+			return
+		}
+		seen[p] = true
+		if name == "" {
+			name = filepath.Base(p)
+		}
+		discovered = append(discovered, RepoSuggestion{Name: name, Path: p})
 	}
-	s.mu.RUnlock()
+	for _, wt := range wl.Worktrees {
+		for _, d := range wt.Directories {
+			addRepo(d.Directory, wt.Repository)
+		}
+	}
+	for _, mc := range wl.ManagedCheckouts {
+		if inferred := inferLocalRepoPath(mc.Directory); inferred != "" {
+			addRepo(inferred, filepath.Base(inferred))
+		}
+	}
+	sort.Slice(discovered, func(i, j int) bool {
+		return strings.ToLower(discovered[i].Name) < strings.ToLower(discovered[j].Name)
+	})
+	return discovered
+}
 
+func (s *Server) cacheDiscoveredRepos(wl delta.WorktreeListResult) {
+	discovered := extractDiscoveredRepos(wl)
+	s.mu.Lock()
+	s.discoveredRepos = discovered
+	s.discoveredReposTime = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *Server) discoverRepos(ctx context.Context, cfg config.Config) []RepoSuggestion {
 	seen := map[string]bool{}
 	out := make([]RepoSuggestion, 0, len(cfg.Repos)+8)
 	for _, r := range cfg.Repos {
@@ -1846,46 +1974,29 @@ func (s *Server) discoverRepos(ctx context.Context, cfg config.Config) []RepoSug
 		})
 	}
 
-	if s.Delta != nil {
+	s.mu.RLock()
+	hasCache := !s.discoveredReposTime.IsZero()
+	cached := append([]RepoSuggestion(nil), s.discoveredRepos...)
+	s.mu.RUnlock()
+
+	if !hasCache && s.Delta != nil && !s.isSyncRunning() {
 		lCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		if wl, err := s.Delta.WorktreeList(lCtx, ""); err == nil {
-			discovered := make([]RepoSuggestion, 0, 8)
-			addRepo := func(p, name string) {
-				p = filepath.Clean(p)
-				if p == "" || seen[p] || strings.Contains(p, "/.delta/worktrees/") || strings.Contains(p, "/.claude/worktrees/") {
-					return
-				}
-				if _, err := os.Stat(filepath.Join(p, ".git")); err != nil {
-					return
-				}
-				seen[p] = true
-				if name == "" {
-					name = filepath.Base(p)
-				}
-				discovered = append(discovered, RepoSuggestion{Name: name, Path: p})
-			}
-			for _, wt := range wl.Worktrees {
-				for _, d := range wt.Directories {
-					addRepo(d.Directory, wt.Repository)
-				}
-			}
-			for _, mc := range wl.ManagedCheckouts {
-				if inferred := inferLocalRepoPath(mc.Directory); inferred != "" {
-					addRepo(inferred, filepath.Base(inferred))
-				}
-			}
-			sort.Slice(discovered, func(i, j int) bool {
-				return strings.ToLower(discovered[i].Name) < strings.ToLower(discovered[j].Name)
-			})
-			out = append(out, discovered...)
+			s.cacheDiscoveredRepos(wl)
+			s.mu.RLock()
+			cached = append([]RepoSuggestion(nil), s.discoveredRepos...)
+			s.mu.RUnlock()
 		}
 		cancel()
 	}
 
-	s.mu.Lock()
-	s.repoCache = append([]RepoSuggestion(nil), out...)
-	s.repoCacheTime = time.Now()
-	s.mu.Unlock()
+	for _, r := range cached {
+		if r.Path == "" || seen[r.Path] {
+			continue
+		}
+		seen[r.Path] = true
+		out = append(out, r)
+	}
 	return out
 }
 
@@ -2009,18 +2120,47 @@ func (s *Server) syncFromDelta(ctx context.Context, force bool) (int, error) {
 	if s.Delta == nil {
 		return 0, nil
 	}
+
+	s.syncStateMu.Lock()
 	if !force && !s.lastSyncTime.IsZero() && time.Since(s.lastSyncTime) < 30*time.Second {
+		s.syncStateMu.Unlock()
 		return 0, nil
 	}
+	s.syncRunning = true
+	s.syncStateMu.Unlock()
+	defer func() {
+		s.syncStateMu.Lock()
+		s.syncRunning = false
+		s.syncStateMu.Unlock()
+	}()
 
-	threads, err := s.Delta.ThreadList(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("delta thread list: %w", err)
+	// Fetch threads and worktrees concurrently to halve CLI round-trip overhead.
+	var (
+		threads    []delta.ThreadListItem
+		threadsErr error
+		wl         delta.WorktreeListResult
+		wlErr      error
+		listWG     sync.WaitGroup
+	)
+	listWG.Add(2)
+	go func() {
+		defer listWG.Done()
+		threads, threadsErr = s.Delta.ThreadList(ctx)
+	}()
+	go func() {
+		defer listWG.Done()
+		wl, wlErr = s.Delta.WorktreeList(ctx, "")
+	}()
+	listWG.Wait()
+	if threadsErr != nil {
+		return 0, fmt.Errorf("delta thread list: %w", threadsErr)
 	}
-	wl, err := s.Delta.WorktreeList(ctx, "")
-	if err != nil {
-		return 0, fmt.Errorf("delta worktree list: %w", err)
+	if wlErr != nil {
+		return 0, fmt.Errorf("delta worktree list: %w", wlErr)
 	}
+
+	// Warm repo suggestions cache directly from WorktreeList so /api/state never needs a second call.
+	s.cacheDiscoveredRepos(wl)
 
 	s.mu.RLock()
 	cfg := s.Config
@@ -2052,17 +2192,24 @@ func (s *Server) syncFromDelta(ctx context.Context, force bool) (int, error) {
 		activeThreads = append(activeThreads, t)
 	}
 
-	// Reconstruct parent/child links via deduplicated `delta thread tree` queries.
+	// Reconstruct parent/child links via cached + deduplicated `delta thread tree` queries.
+	// Delta thread lineage is immutable, so threads already checked in a previous sync are skipped.
+	if s.treeChecked == nil {
+		s.treeChecked = make(map[string]bool)
+	}
+	if s.parentThreadByChild == nil {
+		s.parentThreadByChild = make(map[string]string)
+	}
+
 	var treeMu sync.Mutex
 	visitedThreads := make(map[string]bool, len(activeThreads))
-	parentThreadByChild := make(map[string]string)
 
-	sem := make(chan struct{}, 4)
+	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 treeLoop:
 	for _, t := range activeThreads {
 		treeMu.Lock()
-		alreadySeen := visitedThreads[t.ID]
+		alreadySeen := s.treeChecked[t.ID] || visitedThreads[t.ID]
 		if !alreadySeen {
 			visitedThreads[t.ID] = true
 		}
@@ -2087,14 +2234,17 @@ treeLoop:
 				return
 			}
 			treeMu.Lock()
+			s.treeChecked[tid] = true
 			if tree.RootID != "" {
 				visitedThreads[tree.RootID] = true
+				s.treeChecked[tree.RootID] = true
 			}
 			for _, entry := range tree.Threads {
 				if entry.ID != "" {
 					visitedThreads[entry.ID] = true
+					s.treeChecked[entry.ID] = true
 					if entry.ParentID != "" {
-						parentThreadByChild[entry.ID] = entry.ParentID
+						s.parentThreadByChild[entry.ID] = entry.ParentID
 					}
 				}
 			}
@@ -2188,7 +2338,7 @@ treeLoop:
 	// Pass 2: Wire parent/child relationships among active nodes.
 	for _, t := range activeThreads {
 		childNodeID := nodeIDByThread[t.ID]
-		parentTID := parentThreadByChild[t.ID]
+		parentTID := s.parentThreadByChild[t.ID]
 		if childNodeID == "" || parentTID == "" {
 			continue
 		}
@@ -2215,7 +2365,9 @@ treeLoop:
 		}
 	}
 
+	s.syncStateMu.Lock()
 	s.lastSyncTime = time.Now()
+	s.syncStateMu.Unlock()
 	return syncedCount, nil
 }
 

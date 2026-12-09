@@ -38,18 +38,34 @@ DEMO_ROOT="$(mktemp -d /tmp/delta-mux-demo.XXXXXX)"
 DAEMON_PID=""
 
 cleanup() {
-  if [ -n "$DAEMON_PID" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
-    kill "$DAEMON_PID" 2>/dev/null || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-      kill -0 "$DAEMON_PID" 2>/dev/null || break
-      sleep 0.1
-    done
-    kill -9 "$DAEMON_PID" 2>/dev/null || true
-    wait "$DAEMON_PID" 2>/dev/null || true
+  local pids=""
+  if [ -n "$DAEMON_PID" ]; then
+    pids="$DAEMON_PID"
   fi
-  rm -rf "$DEMO_ROOT"
+  if [ -n "${DEMO_ROOT:-}" ] && [ -f "$DEMO_ROOT/data/daemon.pid" ]; then
+    local file_pid
+    file_pid="$(cat "$DEMO_ROOT/data/daemon.pid" 2>/dev/null || true)"
+    if [ -n "$file_pid" ] && [ "$file_pid" != "$DAEMON_PID" ]; then
+      pids="$pids $file_pid"
+    fi
+  fi
+  for pid in $pids; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -9 "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  if [ -n "${DEMO_ROOT:-}" ]; then
+    pkill -f "$DEMO_ROOT" 2>/dev/null || true
+    rm -rf "$DEMO_ROOT"
+  fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT INT TERM HUP
 
 init_git_repo() {
   local dir="$1"
@@ -431,9 +447,17 @@ export DELTA_MUX_DATA_DIR="$DEMO_ROOT/data"
 export DELTA_BIN="$FAKE_DELTA"
 export DELTA_MUX_THEME="dark"
 
-# 5. Start the isolated daemon and wait for mounts to settle.
+# 5. Start the isolated daemon and wait for its PID file before polling via CLI
+# so EnsureDaemon never races to spawn a second detached daemon.
 "$DELTA_MUX_BIN" daemon >"$DEMO_ROOT/daemon.log" 2>&1 &
 DAEMON_PID=$!
+
+for _ in $(seq 1 40); do
+  if [ -f "$DEMO_ROOT/data/daemon.pid" ]; then
+    break
+  fi
+  sleep 0.05
+done
 
 READY=0
 for _ in $(seq 1 60); do

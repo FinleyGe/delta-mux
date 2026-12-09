@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -660,5 +662,66 @@ func TestHierarchicalTreeNavigation(t *testing.T) {
 	}
 	if got := curDesc(); got != "node:root1" {
 		t.Fatalf("after l on collapsed group:Feat = %s, want node:root1", got)
+	}
+}
+
+var ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+
+func TestEmptyLoadingAndErrorStates(t *testing.T) {
+	// 1. Initial busy state renders Loading instead of "No worktrees yet."
+	m := New(Options{})
+	m.width = 110
+	m.height = 30
+	vLoading := ansiEscapeRe.ReplaceAllString(m.View(), "")
+	if !strings.Contains(vLoading, "Loading worktrees...") {
+		t.Fatalf("expected loading state in initial View(), got:\n%s", vLoading)
+	}
+	if strings.Contains(vLoading, "No worktrees yet.") {
+		t.Fatalf("initial loading state should not render 'No worktrees yet.':\n%s", vLoading)
+	}
+
+	// 2. Load failure on empty state shows persistent retry prompt even after toast clears.
+	updated, _ := m.Update(stateLoadedMsg{err: errors.New("GET /api/state: context deadline exceeded")})
+	m = updated.(Model)
+	updated, _ = m.Update(clearToastMsg{seq: m.toastSeq})
+	m = updated.(Model)
+	vErr := ansiEscapeRe.ReplaceAllString(m.View(), "")
+	if !strings.Contains(vErr, "Failed to load worktrees.") || !strings.Contains(vErr, "to retry") {
+		t.Fatalf("expected persistent error state after toast clear, got:\n%s", vErr)
+	}
+	if strings.Contains(vErr, "No worktrees yet.") {
+		t.Fatalf("error state should not fall back to 'No worktrees yet.':\n%s", vErr)
+	}
+
+	// 3. Truly empty state renders cleanly without Lipgloss multi-space line drift.
+	updated, _ = m.Update(stateLoadedMsg{state: daemon.StateSnapshot{}})
+	m = updated.(Model)
+	vEmpty := ansiEscapeRe.ReplaceAllString(m.View(), "")
+	if !strings.Contains(vEmpty, "No worktrees yet.") {
+		t.Fatalf("expected empty message when loaded with 0 nodes, got:\n%s", vEmpty)
+	}
+	for _, line := range strings.Split(vEmpty, "\n") {
+		if strings.Contains(line, "to sync existing worktrees from Delta") {
+			idx := strings.Index(line, "r to sync existing worktrees from Delta")
+			if idx < 0 {
+				t.Fatalf("missing sync hint line: %q", line)
+			}
+			// Inside the left border ("│   r to sync..."), leading prefix before 'r' should be small (<8 chars),
+			// not padded by ~27 spaces from a newline inside styleMuted.Render.
+			if idx > 8 {
+				t.Fatalf("sync hint line appears over-indented (idx=%d): %q", idx, line)
+			}
+		}
+	}
+
+	// 4. Syncing flag in snapshot schedules a background poll and displays header badge without blocking.
+	updated, cmd := m.Update(stateLoadedMsg{state: daemon.StateSnapshot{Syncing: true, Nodes: sampleNodes()}})
+	m = updated.(Model)
+	if cmd == nil || !m.syncPollActive {
+		t.Fatalf("expected background sync poll scheduled when Syncing=true")
+	}
+	vSyncing := ansiEscapeRe.ReplaceAllString(m.View(), "")
+	if !strings.Contains(vSyncing, "Syncing Delta...") {
+		t.Fatalf("expected 'Syncing Delta...' badge in header when Syncing=true, got:\n%s", vSyncing)
 	}
 }

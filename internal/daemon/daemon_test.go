@@ -819,3 +819,146 @@ esac
 		t.Fatalf("daemon exited with error: %v", err)
 	}
 }
+
+func TestHandleStateNonBlockingAndTreeCache(t *testing.T) {
+	t.Setenv("DELTA_MUX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "fastrepo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v: %s", err, string(out))
+	}
+
+	treeLog := filepath.Join(t.TempDir(), "tree_calls.log")
+	bin := filepath.Join(t.TempDir(), "delta")
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = "--json" ]; then shift; fi
+case "$1 $2" in
+  "thread list")
+    sleep 0.6
+    printf '%s\n' '[
+      {"id":"th_existing","name":"Existing Root","archived":false,"created_at_utc":"2026-12-08 01:00:00 UTC"},
+      {"id":"th_new_child","name":"New Child","archived":false,"created_at_utc":"2026-12-08 02:00:00 UTC"}
+    ]'
+    ;;
+  "worktree list")
+    printf '%s\n' '{"operation":"listed","worktrees":[],"managed_checkouts":[
+      {"worktree_id":"wt-1","directory":"` + repoDir + `/.delta/worktrees/a/fastrepo","thread_id":"th_existing","timeline":"1.1"},
+      {"worktree_id":"wt-2","directory":"` + repoDir + `/.delta/worktrees/b/fastrepo","thread_id":"th_new_child","timeline":"1.2"}
+    ]}'
+    ;;
+  "thread tree")
+    echo "$3" >> "` + treeLog + `"
+    printf '%s\n' '{"root_id":"th_existing","threads":[{"id":"th_existing","parent_id":""},{"id":"th_new_child","parent_id":"th_existing"}]}'
+    ;;
+  *)
+    echo "{}"
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-populate store with one existing node so /api/state must serve immediately
+	// without blocking on the 600ms delta thread list.
+	if _, err := st.Upsert(store.WorktreeNode{
+		ID:       "wt_existing",
+		Name:     "Existing Root",
+		RepoName: "fastrepo",
+		RepoPath: repoDir,
+		ThreadID: "th_existing",
+		Source:   "synced",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	srv := NewServer("test", st, cfg, &delta.Client{BinPath: bin}, &fakeMux{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+
+	client := NewIPCClient(store.SocketPath(dataDir))
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := client.Health(ctx); ok {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 1. /api/state returns immediately (<400ms) even while the 600ms initial delta sync is running.
+	start := time.Now()
+	var snap StateSnapshot
+	if err := client.GetJSON(ctx, "/api/state", &snap); err != nil {
+		t.Fatalf("GET /api/state failed: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("expected non-blocking /api/state (<400ms), took %v", elapsed)
+	}
+	if len(snap.Nodes) < 1 {
+		t.Fatalf("expected pre-populated local node immediately, got %d nodes", len(snap.Nodes))
+	}
+
+	// 2. Wait for background sync to complete and verify the new child node is synced & parent-linked.
+	syncDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(syncDeadline) {
+		if err := client.GetJSON(ctx, "/api/state", &snap); err == nil && len(snap.Nodes) == 2 && !snap.Syncing {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if len(snap.Nodes) != 2 {
+		t.Fatalf("expected 2 nodes after background sync, got %d", len(snap.Nodes))
+	}
+	var childFound bool
+	for _, nv := range snap.Nodes {
+		if nv.Node.ThreadID == "th_new_child" {
+			childFound = true
+			if nv.Node.ParentID != "wt_existing" {
+				t.Fatalf("expected child ParentID=wt_existing, got %q", nv.Node.ParentID)
+			}
+		}
+	}
+	if !childFound {
+		t.Fatalf("expected th_new_child after background sync: %+v", snap.Nodes)
+	}
+
+	rawBefore, err := os.ReadFile(treeLog)
+	if err != nil {
+		t.Fatalf("read tree call log: %v", err)
+	}
+	callsBefore := len(strings.Split(strings.TrimSpace(string(rawBefore)), "\n"))
+	if callsBefore == 0 {
+		t.Fatal("expected at least 1 thread tree call on initial sync")
+	}
+
+	// 3. A forced repeat sync must NOT re-query `delta thread tree` for already-checked threads.
+	if err := client.PostJSON(ctx, "/api/sync", nil, nil); err != nil {
+		t.Fatalf("POST /api/sync failed: %v", err)
+	}
+	rawAfter, err := os.ReadFile(treeLog)
+	if err != nil {
+		t.Fatalf("read tree call log after repeat sync: %v", err)
+	}
+	callsAfter := len(strings.Split(strings.TrimSpace(string(rawAfter)), "\n"))
+	if callsAfter != callsBefore {
+		t.Fatalf("expected cached lineage to skip thread tree on repeat sync: before=%d after=%d", callsBefore, callsAfter)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("daemon exited with error: %v", err)
+	}
+}
