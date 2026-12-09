@@ -88,9 +88,35 @@ delta-mux
 | `?` | 查看完整快捷键帮助 |
 | `q` / `Esc` | 关闭 TUI |
 
-### Zellij 会话内呼出侧边栏
+### Zellij 推荐配置（可选）
 
-在 `delta-mux` 的 Zellij 会话中，随时按 `Ctrl+\`（macOS 和 Linux 开箱即用）即可呼出悬浮侧边栏，也可以直接在任意终端窗格运行 `delta-mux`。其余可选全局快捷键（`Alt+w`、`Alt+[` / `Alt+]`、`Alt+g`）定义在 `~/.config/delta-mux/zellij.kdl`，可在配置文件的 `[zellij_keybindings]` 中自定义后运行 `delta-mux config sync-zellij` 重新生成。
+`delta-mux` 会直接复用你本地的原生 Zellij 环境，**不会注入或覆盖你的 Zellij 配置与快捷键**。在任意终端窗格中直接运行 `delta-mux` 即可打开工作区管理 TUI。
+
+如果你在终端里运行 `agy`、`claude`、`codex` 或各类编辑器，建议在自己的 `~/.config/zellij/config.kdl` 中将 Zellij 默认模式设为 **locked**，避免 Zellij 自身的 `Ctrl+p/o/b/t` 快捷键和 Agent/编辑器冲突（需要切 Tab、分屏或滚动时，随时按 Zellij 默认的 `Ctrl+g` 在 `locked` 和 `normal` 模式之间切换）：
+
+```kdl
+// 避免 Ctrl+p/o/b/t 与 Coding Agent（agy / claude / codex）快捷键冲突
+// 随时按 Zellij 默认的 Ctrl+g 在 locked 与 normal 模式之间切换
+default_mode "locked"
+
+// 可选：在任意窗格一键呼出/收起 delta-mux 悬浮 TUI
+keybinds {
+    shared {
+        bind "Ctrl \\" {
+            Run "delta-mux" "tui" "--close-on-select" {
+                floating true
+                close_on_exit true
+                x "6%"
+                y "6%"
+                width "88%"
+                height "88%"
+            }
+        }
+    }
+}
+```
+
+也可以随时运行 `delta-mux doctor` 检查当前 Zellij 配置是否已开启 `default_mode "locked"`。
 
 ## 常用 CLI 命令
 
@@ -153,13 +179,6 @@ focus = ["enter"]
 unmount = ["x"]
 settings = ["s", ","]
 help = ["?"]
-
-# 可选全局 Zellij 快捷键（修改后运行 `delta-mux config sync-zellij` 重新生成 zellij.kdl）：
-[zellij_keybindings]
-toggle_tui = ['Ctrl \', "Alt w"]
-prev_tab = ["Alt ["]
-next_tab = ["Alt ]"]
-unlock_mode = ["Alt g"]
 ```
 
 ## 环境变量与 `agy-delta` 协同

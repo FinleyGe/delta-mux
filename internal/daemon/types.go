@@ -8,7 +8,7 @@ import (
 
 // DaemonAPIVersion is bumped whenever daemon IPC routes or schemas change incompatibly.
 // Clients automatically replace stale daemons running an older API version.
-const DaemonAPIVersion = 10
+const DaemonAPIVersion = 11
 
 // HealthResponse is returned by GET /health.
 type HealthResponse struct {
@@ -66,7 +66,6 @@ type StateSnapshot struct {
 	Presets           map[string]config.PresetConfig `json:"presets"`
 	PresetOrder       []string                       `json:"preset_order"`
 	Keybindings       config.KeybindingsConfig       `json:"keybindings"`
-	ZellijKeybindings config.ZellijKeybindingsConfig `json:"zellij_keybindings"`
 	Repos             []RepoSuggestion               `json:"repos"`
 	Nodes             []NodeView                     `json:"nodes"`
 	Syncing           bool                           `json:"syncing,omitempty"`

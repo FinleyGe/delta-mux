@@ -15,7 +15,6 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/FinleyGe/delta-mux/internal/config"
 	"github.com/FinleyGe/delta-mux/internal/delta"
 )
 
@@ -23,7 +22,6 @@ import (
 type ZellijDriver struct {
 	BinPath     string
 	SessionName string
-	ConfigPath  string
 	LauncherDir string
 }
 
@@ -41,7 +39,7 @@ func FindZellij() (string, error) {
 }
 
 // NewZellijDriver creates a ZellijDriver, resolving zellij if binPath is empty.
-func NewZellijDriver(binPath, sessionName, configPath, launcherDir string) *ZellijDriver {
+func NewZellijDriver(binPath, sessionName, launcherDir string) *ZellijDriver {
 	if strings.TrimSpace(binPath) == "" {
 		if found, err := FindZellij(); err == nil {
 			binPath = found
@@ -53,7 +51,6 @@ func NewZellijDriver(binPath, sessionName, configPath, launcherDir string) *Zell
 	return &ZellijDriver{
 		BinPath:     binPath,
 		SessionName: sessionName,
-		ConfigPath:  configPath,
 		LauncherDir: launcherDir,
 	}
 }
@@ -89,156 +86,82 @@ func (z *ZellijDriver) Version(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-func escapeKDL(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `"`, `\"`)
-	return s
-}
-
-func formatKDLKeys(keys []string) string {
-	parts := make([]string, 0, len(keys))
-	for _, k := range keys {
-		if t := strings.TrimSpace(k); t != "" {
-			parts = append(parts, `"`+escapeKDL(t)+`"`)
-		}
-	}
-	return strings.Join(parts, " ")
-}
-
-// RenderConfig produces a Zellij 0.46+ KDL v2 config using default keybindings.
-func RenderConfig(deltaMuxBin string) string {
-	return RenderConfigWithKeybinds(deltaMuxBin, config.DefaultZellijKeybindings())
-}
-
-// RenderConfigWithKeybinds produces a Zellij 0.46+ KDL v2 config using locked-by-default mode
-// and customizable global keybindings from config.toml.
-func RenderConfigWithKeybinds(deltaMuxBin string, kb config.ZellijKeybindingsConfig) string {
-	kb = kb.WithDefaults()
-	bin := strings.TrimSpace(deltaMuxBin)
-	if bin == "" {
-		bin = "delta-mux"
-	}
-	escapedBin := escapeKDL(bin)
-
-	var toggleBlocks strings.Builder
-	for _, k := range kb.ToggleTUI {
-		k = strings.TrimSpace(k)
-		if k == "" {
-			continue
-		}
-		fmt.Fprintf(&toggleBlocks, `        bind "%s" {
-            Run "%s" "tui" "--close-on-select" {
-                floating true
-                close_on_exit true
-                x "6%%"
-                y "6%%"
-                width "88%%"
-                height "88%%"
-            }
-        }
-`, escapeKDL(k), escapedBin)
-	}
-
-	prevKeys := formatKDLKeys(kb.PrevTab)
-	nextKeys := formatKDLKeys(kb.NextTab)
-	unlockKeys := formatKDLKeys(kb.UnlockMode)
-	normalReturnKeys := `"Esc"`
-	if unlockKeys != "" {
-		normalReturnKeys += " " + unlockKeys
-	}
-
-	return fmt.Sprintf(`// Managed by delta-mux. Edit [zellij_keybindings] in config.toml and run 'delta-mux config sync-zellij'.
-// default_mode "locked" keeps all agent/editor shortcuts (Ctrl+p/o/b/t/g) conflict-free.
+// RecommendedZellijLockedConfig returns an optional Zellij config snippet enabling
+// locked mode by default and binding a floating delta-mux TUI toggle without
+// clearing the user's existing Zellij keybindings.
+func RecommendedZellijLockedConfig() string {
+	return `// Avoid Ctrl+p/o/b/t shortcut conflicts with coding agents (agy / claude / codex).
+// Press Ctrl+g (Zellij default) to toggle between locked and normal mode.
 default_mode "locked"
 
-keybinds clear-defaults=true {
-    locked {
-%s        bind %s { GoToPreviousTab; }
-        bind %s { GoToNextTab; }
-        bind %s { SwitchToMode "normal"; }
-    }
-    normal {
-        bind %s { SwitchToMode "locked"; }
-        bind %s { GoToPreviousTab; }
-        bind %s { GoToNextTab; }
-        bind "n" { NewTab; SwitchToMode "locked"; }
-        bind "x" { CloseTab; SwitchToMode "locked"; }
-        bind "d" { Detach; }
-        bind "q" { Quit; }
-        bind "h" "Left" { MoveFocus "left"; }
-        bind "j" "Down" { MoveFocus "down"; }
-        bind "k" "Up" { MoveFocus "up"; }
-        bind "l" "Right" { MoveFocus "right"; }
-        bind "s" { NewPane "down"; SwitchToMode "locked"; }
-        bind "v" { NewPane "right"; SwitchToMode "locked"; }
-        bind "f" { ToggleFloatingPanes; SwitchToMode "locked"; }
-        bind "[" { SwitchToMode "scroll"; }
-    }
-    scroll {
-        bind "Esc" "q" { SwitchToMode "locked"; }
-        bind "j" "Down" { ScrollDown; }
-        bind "k" "Up" { ScrollUp; }
-        bind "Ctrl d" { HalfPageScrollDown; }
-        bind "Ctrl u" { HalfPageScrollUp; }
-        bind "g" { ScrollToTop; }
-        bind "G" { ScrollToBottom; }
-        bind "/" { SwitchToMode "entersearch"; SearchInput 0; }
-    }
-    entersearch {
-        bind "Esc" { SwitchToMode "scroll"; }
-        bind "Enter" { SwitchToMode "search"; }
-    }
-    search {
-        bind "Esc" "q" { SwitchToMode "locked"; }
-        bind "n" { Search "down"; }
-        bind "N" { Search "up"; }
+// Optional: bind a hotkey to toggle the floating delta-mux TUI from any pane.
+keybinds {
+    shared {
+        bind "Ctrl \\" {
+            Run "delta-mux" "tui" "--close-on-select" {
+                floating true
+                close_on_exit true
+                x "6%"
+                y "6%"
+                width "88%"
+                height "88%"
+            }
+        }
     }
 }
-`, toggleBlocks.String(), prevKeys, nextKeys, unlockKeys, normalReturnKeys, prevKeys, nextKeys)
+`
 }
 
-// EnsureConfigFile writes zellij.kdl with default keybindings if missing (or when overwrite is true).
-func EnsureConfigFile(path, deltaMuxBin string, overwrite bool) error {
-	return EnsureConfigFileWithKeybinds(path, deltaMuxBin, config.DefaultZellijKeybindings(), overwrite)
-}
-
-// EnsureConfigFileWithKeybinds writes zellij.kdl using kb if missing (or when overwrite is true).
-func EnsureConfigFileWithKeybinds(path, deltaMuxBin string, kb config.ZellijKeybindingsConfig, overwrite bool) error {
-	if !overwrite {
-		if _, err := os.Stat(path); err == nil {
-			return nil
+// HasLockedDefaultMode reports whether a Zellij KDL config enables `default_mode "locked"`.
+func HasLockedDefaultMode(content string) bool {
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := rawLine
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = line[:idx]
+		}
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) >= 2 && fields[0] == "default_mode" && (fields[1] == `"locked"` || fields[1] == "locked") {
+			return true
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create zellij config dir: %w", err)
-	}
-	return os.WriteFile(path, []byte(RenderConfigWithKeybinds(deltaMuxBin, kb)), 0o644)
+	return false
 }
 
-// ValidateConfig runs `zellij --config <path> setup --check`.
-func (z *ZellijDriver) ValidateConfig(ctx context.Context, path string) error {
-	if err := z.Available(); err != nil {
-		return err
+// DetectZellijLockedMode inspects the user's native Zellij config file (if present)
+// and reports its path and whether `default_mode "locked"` is enabled.
+func DetectZellijLockedMode() (configPath string, locked bool) {
+	var candidates []string
+	if p := strings.TrimSpace(os.Getenv("ZELLIJ_CONFIG_FILE")); p != "" {
+		candidates = append(candidates, p)
 	}
-	cmd := exec.CommandContext(ctx, z.BinPath, "--config", path, "setup", "--check")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("zellij config check failed: %w: %s", err, strings.TrimSpace(string(out)))
+	if dir := strings.TrimSpace(os.Getenv("ZELLIJ_CONFIG_DIR")); dir != "" {
+		candidates = append(candidates, filepath.Join(dir, "config.kdl"))
 	}
-	return nil
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		candidates = append(candidates, filepath.Join(xdg, "zellij", "config.kdl"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, ".config", "zellij", "config.kdl"))
+		if runtime.GOOS == "darwin" {
+			candidates = append(candidates, filepath.Join(home, "Library", "Application Support", "org.Zellij-Contributors.Zellij", "config.kdl"))
+		}
+	}
+	for _, p := range candidates {
+		raw, err := os.ReadFile(p)
+		if err == nil {
+			return p, HasLockedDefaultMode(string(raw))
+		}
+	}
+	return "", false
 }
 
-// AttachCommand builds the interactive command to attach or create the Zellij session.
+// AttachCommand builds the interactive command to attach or create the Zellij session
+// using the user's native Zellij configuration.
 func (z *ZellijDriver) AttachCommand() (*exec.Cmd, error) {
 	if err := z.Available(); err != nil {
 		return nil, err
 	}
-	args := []string{}
-	if z.ConfigPath != "" {
-		args = append(args, "--config", z.ConfigPath)
-	}
-	args = append(args, "attach", "-c", z.SessionName)
-	cmd := exec.Command(z.BinPath, args...)
+	cmd := exec.Command(z.BinPath, "attach", "-c", z.SessionName)
 	cmd.Env = z.zellijEnv()
 	return cmd, nil
 }

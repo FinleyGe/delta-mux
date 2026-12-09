@@ -985,7 +985,6 @@ func (s settingsModalState) view() string {
 
 func renderHelpModal(snap daemon.StateSnapshot, maxW, maxH int) string {
 	kb := snap.Keybindings.WithDefaults()
-	zkb := snap.ZellijKeybindings.WithDefaults()
 	cfgPath := snap.ConfigPath
 	if cfgPath == "" {
 		cfgPath = config.ConfigPath()
@@ -1033,14 +1032,15 @@ func renderHelpModal(snap daemon.StateSnapshot, maxW, maxH int) string {
 	}
 
 	zellijItems := []bindItem{
-		{config.FormatKeys(zkb.ToggleTUI), "Toggle floating TUI"},
-		{config.FormatKeys(zkb.PrevTab) + " / " + config.FormatKeys(zkb.NextTab), "Previous / next tab"},
-		{config.FormatKeys(zkb.UnlockMode), "Unlock Zellij normal mode"},
+		{"delta-mux", "Open TUI from any pane"},
+		{"Ctrl+g", "Toggle Zellij locked/normal mode"},
 	}
 
 	leftCol := renderSection("Worktree Actions", worktreeItems, 13)
 	rightCol := renderSection("Navigation & View", navItems, 16) + "\n\n" +
-		renderSection("Zellij Global", zellijItems, 16)
+		renderSection("Zellij", zellijItems, 16) + "\n" +
+		styleMuted.Render(`  Tip: set default_mode "locked" in ~/.config/zellij/config.kdl`) + "\n" +
+		styleSubtle.Render("  (run 'delta-mux doctor' for optional KDL snippet)")
 
 	var body string
 	if maxW >= 96 {
@@ -1051,9 +1051,9 @@ func renderHelpModal(snap daemon.StateSnapshot, maxW, maxH int) string {
 
 	var out strings.Builder
 	out.WriteString(styleModalTitle.Render("Keyboard Shortcuts") + "\n")
-	out.WriteString(styleMuted.Render("Customize in "+cfgPath+" ([keybindings] & [zellij_keybindings])") + "\n\n")
+	out.WriteString(styleMuted.Render("Customize in "+cfgPath+" ([keybindings])") + "\n\n")
 	out.WriteString(body + "\n\n")
-	out.WriteString(styleSubtle.Render("CLI: delta-mux config edit  ·  delta-mux config sync-zellij") + "\n")
+	out.WriteString(styleSubtle.Render("CLI: delta-mux config edit  ·  delta-mux config show  ·  delta-mux doctor") + "\n")
 	out.WriteString(
 		styleKeyHint.Render(config.PrimaryKey(kb.Help)+" / Esc") + styleKeyDesc.Render(" close   ") +
 			styleKeyHint.Render(config.PrimaryKey(kb.Settings)) + styleKeyDesc.Render(" open settings"),

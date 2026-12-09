@@ -88,9 +88,35 @@ delta-mux
 | `?` | Show full keyboard shortcuts reference |
 | `q` / `Esc` | Close TUI |
 
-### Session Shortcuts (Zellij)
+### Recommended Zellij Setup (Optional)
 
-When running inside the `delta-mux` Zellij session, you can open the sidebar TUI at any time with `Ctrl+\` (works out of the box on macOS and Linux) or run `delta-mux` in any pane. Optional tab/mode shortcuts (`Alt+w`, `Alt+[` / `Alt+]`, `Alt+g`) are also configured in `~/.config/delta-mux/zellij.kdl` and can be customized under `[zellij_keybindings]` followed by `delta-mux config sync-zellij`.
+`delta-mux` uses your native Zellij setup as-is and **never modifies or overrides your Zellij keybindings**. Inside any pane, run `delta-mux` to open the worktree manager TUI.
+
+If you run coding agents (`agy`, `claude`, `codex`) or terminal editors that use `Ctrl+p`, `Ctrl+o`, `Ctrl+b`, or `Ctrl+t`, we recommend enabling Zellij's **locked mode** by default in `~/.config/zellij/config.kdl` (press Zellij's default `Ctrl+g` anytime to toggle between `locked` and `normal` mode):
+
+```kdl
+// Avoid Ctrl+p/o/b/t shortcut conflicts with coding agents (agy / claude / codex).
+// Press Ctrl+g (Zellij default) to toggle between locked and normal mode.
+default_mode "locked"
+
+// Optional: bind a hotkey to toggle the floating delta-mux TUI from any pane.
+keybinds {
+    shared {
+        bind "Ctrl \\" {
+            Run "delta-mux" "tui" "--close-on-select" {
+                floating true
+                close_on_exit true
+                x "6%"
+                y "6%"
+                width "88%"
+                height "88%"
+            }
+        }
+    }
+}
+```
+
+Run `delta-mux doctor` anytime to check whether `default_mode "locked"` is active in your Zellij config.
 
 ## CLI Reference
 
@@ -153,13 +179,6 @@ focus = ["enter"]
 unmount = ["x"]
 settings = ["s", ","]
 help = ["?"]
-
-# Optional global Zellij shortcuts (run `delta-mux config sync-zellij` to regenerate zellij.kdl):
-[zellij_keybindings]
-toggle_tui = ['Ctrl \', "Alt w"]
-prev_tab = ["Alt ["]
-next_tab = ["Alt ]"]
-unlock_mode = ["Alt g"]
 ```
 
 ## Environment Variables & `agy-delta` Integration

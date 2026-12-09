@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -162,6 +163,8 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 func TestKeybindingsMergeAndMatching(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
 	content := `
+zellij_config_path = "~/.config/delta-mux/zellij.kdl"
+
 [keybindings]
 unmount = ["X", "ctrl+u"]
 help = ["?", "h"]
@@ -192,22 +195,22 @@ toggle_tui = ["Alt t"]
 	if MatchKey("h", cfg.Keybindings.ShowArchived) {
 		t.Fatal("case sensitivity failed: lowercase 'h' should not match uppercase 'H'")
 	}
-	// Zellij keybindings override toggle_tui while keeping other defaults.
-	if len(cfg.ZellijKeybindings.ToggleTUI) != 1 || cfg.ZellijKeybindings.ToggleTUI[0] != "Alt t" {
-		t.Fatalf("unexpected zellij toggle_tui: %+v", cfg.ZellijKeybindings.ToggleTUI)
-	}
-	if len(cfg.ZellijKeybindings.PrevTab) != 1 || cfg.ZellijKeybindings.PrevTab[0] != "Alt [" {
-		t.Fatalf("expected default zellij prev_tab preserved: %+v", cfg.ZellijKeybindings.PrevTab)
-	}
-	// Round-trip save preserves custom keybindings.
+	// Round-trip save preserves custom keybindings and drops legacy Zellij config fields.
 	if err := SaveTo(path, cfg); err != nil {
 		t.Fatalf("SaveTo failed: %v", err)
+	}
+	rawSaved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read saved config failed: %v", err)
+	}
+	if strings.Contains(string(rawSaved), "zellij_keybindings") || strings.Contains(string(rawSaved), "zellij_config_path") {
+		t.Fatalf("expected legacy zellij config fields to be omitted on save, got:\n%s", string(rawSaved))
 	}
 	reloaded, err := LoadFrom(path)
 	if err != nil {
 		t.Fatalf("reload failed: %v", err)
 	}
-	if !MatchKey("ctrl+u", reloaded.Keybindings.Unmount) || reloaded.ZellijKeybindings.ToggleTUI[0] != "Alt t" {
-		t.Fatalf("round-trip lost custom keybindings: %+v %+v", reloaded.Keybindings, reloaded.ZellijKeybindings)
+	if !MatchKey("ctrl+u", reloaded.Keybindings.Unmount) {
+		t.Fatalf("round-trip lost custom keybindings: %+v", reloaded.Keybindings)
 	}
 }

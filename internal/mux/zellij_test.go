@@ -3,11 +3,10 @@ package mux
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/FinleyGe/delta-mux/internal/config"
 )
 
 func TestZellijDriverActionsWithFakeBinary(t *testing.T) {
@@ -43,7 +42,7 @@ esac
 		t.Fatal(err)
 	}
 
-	drv := NewZellijDriver(fakeBin, "delta-mux", filepath.Join(dir, "zellij.kdl"), filepath.Join(dir, "launchers"))
+	drv := NewZellijDriver(fakeBin, "delta-mux", filepath.Join(dir, "launchers"))
 	ctx := context.Background()
 
 	// Creating a brand-new tab invokes new-tab with launcher script and returns tab ID 42.
@@ -86,7 +85,7 @@ esac
 
 func TestWriteLauncherScriptEnvContract(t *testing.T) {
 	dir := t.TempDir()
-	drv := NewZellijDriver("/bin/true", "delta-mux", filepath.Join(dir, "zellij.kdl"), filepath.Join(dir, "launchers"))
+	drv := NewZellijDriver("/bin/true", "delta-mux", filepath.Join(dir, "launchers"))
 
 	scriptPath, err := drv.WriteLauncherScript(TabSpec{
 		NodeID:  "wt_contract",
@@ -145,36 +144,57 @@ func TestWriteLauncherScriptEnvContract(t *testing.T) {
 	}
 }
 
-func TestRenderConfigValidatesWithRealZellij(t *testing.T) {
+func TestAttachCommandDoesNotInjectConfig(t *testing.T) {
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "zellij")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	drv := NewZellijDriver(fakeBin, "delta-mux", filepath.Join(dir, "launchers"))
+	cmd, err := drv.AttachCommand()
+	if err != nil {
+		t.Fatalf("AttachCommand failed: %v", err)
+	}
+	got := strings.Join(cmd.Args, " ")
+	if strings.Contains(got, "--config") {
+		t.Fatalf("AttachCommand must not inject --config, got: %s", got)
+	}
+	if !strings.HasSuffix(got, "attach -c delta-mux") {
+		t.Fatalf("unexpected AttachCommand args: %s", got)
+	}
+}
+
+func TestRecommendedZellijLockedConfigValidatesWithRealZellij(t *testing.T) {
 	bin, err := FindZellij()
 	if err != nil {
 		t.Skip("zellij not installed")
 	}
-	cfgPath := filepath.Join(t.TempDir(), "zellij.kdl")
-	if err := EnsureConfigFile(cfgPath, "/Users/test/.local/bin/delta-mux", true); err != nil {
-		t.Fatalf("EnsureConfigFile failed: %v", err)
+	cfgPath := filepath.Join(t.TempDir(), "config.kdl")
+	if err := os.WriteFile(cfgPath, []byte(RecommendedZellijLockedConfig()), 0o644); err != nil {
+		t.Fatalf("write recommended config failed: %v", err)
 	}
-	drv := NewZellijDriver(bin, "delta-mux", cfgPath, t.TempDir())
-	if err := drv.ValidateConfig(context.Background(), cfgPath); err != nil {
-		t.Fatalf("real zellij rejected generated config: %v", err)
+	cmd := exec.Command(bin, "--config", cfgPath, "setup", "--check")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("real zellij rejected recommended config: %v\n%s", err, string(out))
 	}
+}
 
-	// Custom keybindings must also validate cleanly with real zellij.
-	customKB := config.ZellijKeybindingsConfig{
-		ToggleTUI:  []string{"Alt t"},
-		PrevTab:    []string{"Alt h"},
-		NextTab:    []string{"Alt l"},
-		UnlockMode: []string{"Alt u"},
+func TestHasLockedDefaultMode(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{name: "active", in: "default_mode \"locked\"\n", want: true},
+		{name: "commented", in: "// default_mode \"locked\"\n", want: false},
+		{name: "inline comment", in: "  default_mode \"locked\" // avoid conflicts\n", want: true},
+		{name: "normal mode", in: "default_mode \"normal\"\n", want: false},
+		{name: "empty", in: "", want: false},
 	}
-	if err := EnsureConfigFileWithKeybinds(cfgPath, "/Users/test/.local/bin/delta-mux", customKB, true); err != nil {
-		t.Fatalf("EnsureConfigFileWithKeybinds failed: %v", err)
-	}
-	if err := drv.ValidateConfig(context.Background(), cfgPath); err != nil {
-		t.Fatalf("real zellij rejected custom keybindings config: %v", err)
-	}
-	raw, _ := os.ReadFile(cfgPath)
-	if !strings.Contains(string(raw), `bind "Alt t"`) || !strings.Contains(string(raw), `bind "Alt h"`) {
-		t.Fatalf("expected custom keybinds in rendered zellij.kdl:\n%s", string(raw))
+	for _, tc := range cases {
+		if got := HasLockedDefaultMode(tc.in); got != tc.want {
+			t.Fatalf("%s: HasLockedDefaultMode = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -293,7 +313,7 @@ esac
 		t.Fatal(err)
 	}
 
-	drv := NewZellijDriver(fakeBin, "delta-mux", filepath.Join(dir, "zellij.kdl"), filepath.Join(dir, "launchers"))
+	drv := NewZellijDriver(fakeBin, "delta-mux", filepath.Join(dir, "launchers"))
 	ctx := context.Background()
 
 	panes, err := drv.ListPanes(ctx)
@@ -331,7 +351,7 @@ func TestWriteLauncherScriptMultiProjectUX(t *testing.T) {
 	dir := t.TempDir()
 	shimDir := filepath.Join(dir, "shims")
 	shellDir := filepath.Join(dir, "shell")
-	drv := NewZellijDriver("/bin/true", "delta-mux", filepath.Join(dir, "zellij.kdl"), filepath.Join(dir, "launchers"))
+	drv := NewZellijDriver("/bin/true", "delta-mux", filepath.Join(dir, "launchers"))
 
 	scriptPath, err := drv.WriteLauncherScript(TabSpec{
 		NodeID:         "wt_multi",
@@ -422,7 +442,7 @@ esac
 	}
 
 	launchDir := filepath.Join(dir, "launchers")
-	drv := NewZellijDriver(fakeBin, "delta-mux", filepath.Join(dir, "zellij.kdl"), launchDir)
+	drv := NewZellijDriver(fakeBin, "delta-mux", launchDir)
 	ctx := context.Background()
 
 	// Pre-write main tab launcher to verify OpenPane does not overwrite it.

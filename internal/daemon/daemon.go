@@ -399,7 +399,6 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		Presets:           cfg.Presets,
 		PresetOrder:       cfg.PresetNames(),
 		Keybindings:       cfg.Keybindings.WithDefaults(),
-		ZellijKeybindings: cfg.ZellijKeybindings.WithDefaults(),
 		Repos:             s.discoverRepos(ctx, cfg),
 		Nodes:             views,
 		Syncing:           s.isSyncRunning(),

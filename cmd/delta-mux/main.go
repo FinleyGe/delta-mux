@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -107,9 +106,8 @@ Worktree commands (every item = 1 isolated Delta thread with 1+ attached repos):
 Utility commands:
   delta-mux config show            Show active config, presets, and keybindings
   delta-mux config edit            Open config.toml in $VISUAL / $EDITOR
-  delta-mux config sync-zellij     Regenerate zellij.kdl from [zellij_keybindings]
-  delta-mux config init [--force]  Write starter config.toml and zellij.kdl
-  delta-mux config path            Show config, zellij.kdl, and data directory paths
+  delta-mux config init [--force]  Write starter config.toml
+  delta-mux config path            Show config and data directory paths
   delta-mux doctor                 Check delta, zellij, config, and daemon health
   delta-mux version                Show version
 `)
@@ -144,9 +142,6 @@ func cmdUp(args []string) error {
 		return err
 	}
 	_ = config.WriteDefault(config.ConfigPath(), false)
-	if err := mux.EnsureConfigFileWithKeybinds(cfg.ZellijConfigPath, selfExecutable(), cfg.ZellijKeybindings, false); err != nil {
-		return fmt.Errorf("ensure zellij config: %w", err)
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	client, err := daemon.EnsureDaemon(ctx, config.DataDir(), selfExecutable())
@@ -160,7 +155,7 @@ func cmdUp(args []string) error {
 		return tui.Run(tui.Options{Client: client, Theme: cfg.Theme})
 	}
 
-	drv := mux.NewZellijDriver("", cfg.ZellijSession, cfg.ZellijConfigPath, store.LauncherDir(config.DataDir()))
+	drv := mux.NewZellijDriver("", cfg.ZellijSession, store.LauncherDir(config.DataDir()))
 	attachCmd, err := drv.AttachCommand()
 	if err != nil {
 		return err
@@ -168,7 +163,7 @@ func cmdUp(args []string) error {
 	attachCmd.Stdin = os.Stdin
 	attachCmd.Stdout = os.Stdout
 	attachCmd.Stderr = os.Stderr
-	fmt.Fprintf(os.Stderr, "Attaching Zellij session %q (Alt+w or Ctrl+\\ opens delta-mux sidebar; Alt+[/] switches tabs)...\n", cfg.ZellijSession)
+	fmt.Fprintf(os.Stderr, "Attaching Zellij session %q (run `delta-mux` in any pane to open the TUI; run `delta-mux doctor` for optional Zellij locked-mode tips)...\n", cfg.ZellijSession)
 	return attachCmd.Run()
 }
 
@@ -197,7 +192,7 @@ func cmdTUI(args []string) error {
 		rawPaneID := strings.TrimSpace(os.Getenv("ZELLIJ_PANE_ID"))
 		var paneCtrl tui.PaneController
 		if rawPaneID != "" {
-			paneCtrl = mux.NewZellijDriver("", session, cfg.ZellijConfigPath, store.LauncherDir(config.DataDir()))
+			paneCtrl = mux.NewZellijDriver("", session, store.LauncherDir(config.DataDir()))
 		}
 		var shouldRun bool
 		guard, shouldRun, err = tui.AcquireFloatingGuard(sigCtx, tui.GuardOptions{
@@ -258,7 +253,7 @@ func cmdDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
-	drv := mux.NewZellijDriver("", cfg.ZellijSession, cfg.ZellijConfigPath, store.LauncherDir(config.DataDir()))
+	drv := mux.NewZellijDriver("", cfg.ZellijSession, store.LauncherDir(config.DataDir()))
 	srv := daemon.NewServer(version, st, cfg, deltaClient, drv)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -667,9 +662,7 @@ func cmdAdopt(args []string) error {
 
 func cmdConfig(args []string) error {
 	if len(args) == 0 || args[0] == "path" {
-		cfg, _ := config.Load()
 		fmt.Printf("config.toml : %s\n", config.ConfigPath())
-		fmt.Printf("zellij.kdl  : %s\n", cfg.ZellijConfigPath)
 		fmt.Printf("data dir    : %s\n", config.DataDir())
 		fmt.Printf("socket      : %s\n", store.SocketPath(config.DataDir()))
 		return nil
@@ -704,7 +697,6 @@ func cmdConfig(args []string) error {
 			}
 		}
 		kb := cfg.Keybindings.WithDefaults()
-		zkb := cfg.ZellijKeybindings.WithDefaults()
 		fmt.Println("\nTUI Keybindings ([keybindings] in config.toml):")
 		for _, row := range []struct {
 			name string
@@ -737,29 +729,7 @@ func cmdConfig(args []string) error {
 		} {
 			fmt.Printf("  %-15s %s\n", row.name, config.FormatKeys(row.keys))
 		}
-		fmt.Println("\nZellij Global Keybindings ([zellij_keybindings] -> zellij.kdl):")
-		fmt.Printf("  %-15s %s\n", "toggle_tui", config.FormatKeys(zkb.ToggleTUI))
-		fmt.Printf("  %-15s %s\n", "prev_tab", config.FormatKeys(zkb.PrevTab))
-		fmt.Printf("  %-15s %s\n", "next_tab", config.FormatKeys(zkb.NextTab))
-		fmt.Printf("  %-15s %s\n", "unlock_mode", config.FormatKeys(zkb.UnlockMode))
-		return nil
-	}
-	if args[0] == "sync-zellij" {
-		cfg, err := config.Load()
-		if err != nil {
-			return err
-		}
-		if err := mux.EnsureConfigFileWithKeybinds(cfg.ZellijConfigPath, selfExecutable(), cfg.ZellijKeybindings, true); err != nil {
-			return err
-		}
-		drv := mux.NewZellijDriver("", cfg.ZellijSession, cfg.ZellijConfigPath, store.LauncherDir(config.DataDir()))
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := drv.ValidateConfig(ctx, cfg.ZellijConfigPath); err != nil {
-			return fmt.Errorf("wrote %s, but zellij validation failed: %w", cfg.ZellijConfigPath, err)
-		}
-		fmt.Printf("Updated and validated %s from [zellij_keybindings].\n", cfg.ZellijConfigPath)
-		fmt.Println("Note: restart/reattach Zellij session for new Zellij global keybinds to take effect.")
+		fmt.Println("\nZellij: uses your native Zellij config without overriding keybindings (run `delta-mux doctor` for optional locked-mode snippet).")
 		return nil
 	}
 	if args[0] == "edit" {
@@ -783,24 +753,17 @@ func cmdConfig(args []string) error {
 	}
 	if args[0] == "init" {
 		fs := flag.NewFlagSet("config init", flag.ContinueOnError)
-		force := fs.Bool("force", false, "overwrite existing config.toml and zellij.kdl")
+		force := fs.Bool("force", false, "overwrite existing config.toml")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		if err := config.WriteDefault(config.ConfigPath(), *force); err != nil {
 			return err
 		}
-		cfg, err := config.Load()
-		if err != nil {
-			return err
-		}
-		if err := mux.EnsureConfigFileWithKeybinds(cfg.ZellijConfigPath, selfExecutable(), cfg.ZellijKeybindings, *force); err != nil {
-			return err
-		}
-		fmt.Printf("Initialized:\n  %s\n  %s\n", config.ConfigPath(), cfg.ZellijConfigPath)
+		fmt.Printf("Initialized:\n  %s\n", config.ConfigPath())
 		return nil
 	}
-	return fmt.Errorf("usage: delta-mux config [show | edit | sync-zellij | init [--force] | path]")
+	return fmt.Errorf("usage: delta-mux config [show | edit | init [--force] | path]")
 }
 
 func cmdDoctor(args []string) error {
@@ -842,19 +805,12 @@ func cmdDoctor(args []string) error {
 		}
 	}
 
-	// 3. Zellij + KDL validation
-	drv := mux.NewZellijDriver("", cfg.ZellijSession, cfg.ZellijConfigPath, store.LauncherDir(config.DataDir()))
+	// 3. Zellij
+	drv := mux.NewZellijDriver("", cfg.ZellijSession, store.LauncherDir(config.DataDir()))
 	if ver, err := drv.Version(ctx); err != nil {
 		check("zellij", false, err.Error())
 	} else {
 		check("zellij", true, fmt.Sprintf("%s (%s)", ver, drv.BinPath))
-		if err := mux.EnsureConfigFile(cfg.ZellijConfigPath, selfExecutable(), false); err != nil {
-			check("zellij.kdl", false, err.Error())
-		} else if err := drv.ValidateConfig(ctx, cfg.ZellijConfigPath); err != nil {
-			check("zellij.kdl", false, err.Error())
-		} else {
-			check("zellij.kdl", true, fmt.Sprintf("%s (valid)", cfg.ZellijConfigPath))
-		}
 	}
 
 	// 4. Daemon health
@@ -867,27 +823,21 @@ func cmdDoctor(args []string) error {
 		check("mount daemon", true, fmt.Sprintf("pid=%d api=v%d active_mounts=%d sock=%s", hr.PID, hr.APIVersion, hr.Mounts, store.SocketPath(config.DataDir())))
 	}
 
-	// 5. Ghostty Option-as-Alt hint (informational only)
-	home, _ := os.UserHomeDir()
-	ghosttyCfgPaths := []string{
-		filepath.Join(home, "Library", "Application Support", "com.mitchellh.ghostty", "config"),
-		filepath.Join(home, ".config", "ghostty", "config"),
-	}
-	hasOptionAsAlt := false
-	foundGhosttyCfg := ""
-	for _, p := range ghosttyCfgPaths {
-		if raw, err := os.ReadFile(p); err == nil {
-			foundGhosttyCfg = p
-			if strings.Contains(string(raw), "macos-option-as-alt") {
-				hasOptionAsAlt = true
-			}
-			break
-		}
-	}
-	if hasOptionAsAlt {
-		fmt.Printf("  ✓ %-16s macos-option-as-alt detected (%s)\n", "ghostty hint", foundGhosttyCfg)
+	// 5. Optional Zellij locked-mode hint (delta-mux never injects or modifies Zellij keybindings)
+	if zCfgPath, locked := mux.DetectZellijLockedMode(); locked {
+		fmt.Printf("  ✓ %-16s default_mode \"locked\" detected (%s)\n", "zellij mode", zCfgPath)
 	} else {
-		fmt.Printf("  i %-16s Tip: add `macos-option-as-alt = true` to Ghostty config for Option+w (Ctrl+\\ always works too)\n", "ghostty hint")
+		targetHint := "~/.config/zellij/config.kdl"
+		if zCfgPath != "" {
+			targetHint = zCfgPath
+		}
+		fmt.Printf("  i %-16s delta-mux does not modify your Zellij keybindings.\n", "zellij tip")
+		fmt.Printf("    %-16s To avoid Ctrl+p/o/b/t conflicts with coding agents, consider adding `default_mode \"locked\"`\n", "")
+		fmt.Printf("    %-16s to %s (press Ctrl+g anytime to toggle locked/normal mode):\n\n", "", targetHint)
+		for _, line := range strings.Split(strings.TrimRight(mux.RecommendedZellijLockedConfig(), "\n"), "\n") {
+			fmt.Printf("      %s\n", line)
+		}
+		fmt.Println()
 	}
 
 	if !okAll {

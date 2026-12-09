@@ -58,15 +58,6 @@ type KeybindingsConfig struct {
 	Quit         []string `toml:"quit" json:"quit"`
 }
 
-// ZellijKeybindingsConfig defines customizable global Zellij shortcuts rendered into zellij.kdl.
-// Uses Zellij key syntax such as "Alt w", "Ctrl \\", "Alt [", "Alt ]", "Alt g".
-type ZellijKeybindingsConfig struct {
-	ToggleTUI  []string `toml:"toggle_tui" json:"toggle_tui"`
-	PrevTab    []string `toml:"prev_tab" json:"prev_tab"`
-	NextTab    []string `toml:"next_tab" json:"next_tab"`
-	UnlockMode []string `toml:"unlock_mode" json:"unlock_mode"`
-}
-
 // DefaultKeybindings returns the built-in TUI keybindings.
 func DefaultKeybindings() KeybindingsConfig {
 	return KeybindingsConfig{
@@ -94,16 +85,6 @@ func DefaultKeybindings() KeybindingsConfig {
 		Right:        []string{"l", "right"},
 		ToggleGroup:  []string{"space"},
 		Quit:         []string{"q", "esc"},
-	}
-}
-
-// DefaultZellijKeybindings returns the built-in Zellij global keybindings.
-func DefaultZellijKeybindings() ZellijKeybindingsConfig {
-	return ZellijKeybindingsConfig{
-		ToggleTUI:  []string{"Alt w", `Ctrl \`},
-		PrevTab:    []string{"Alt ["},
-		NextTab:    []string{"Alt ]"},
-		UnlockMode: []string{"Alt g"},
 	}
 }
 
@@ -152,17 +133,6 @@ func (k KeybindingsConfig) WithDefaults() KeybindingsConfig {
 		Right:        mergeKeySlice(d.Right, k.Right),
 		ToggleGroup:  mergeKeySlice(d.ToggleGroup, k.ToggleGroup),
 		Quit:         mergeKeySlice(d.Quit, k.Quit),
-	}
-}
-
-// WithDefaults fills any empty Zellij keybinding entries with their defaults.
-func (z ZellijKeybindingsConfig) WithDefaults() ZellijKeybindingsConfig {
-	d := DefaultZellijKeybindings()
-	return ZellijKeybindingsConfig{
-		ToggleTUI:  mergeKeySlice(d.ToggleTUI, z.ToggleTUI),
-		PrevTab:    mergeKeySlice(d.PrevTab, z.PrevTab),
-		NextTab:    mergeKeySlice(d.NextTab, z.NextTab),
-		UnlockMode: mergeKeySlice(d.UnlockMode, z.UnlockMode),
 	}
 }
 
@@ -269,7 +239,6 @@ func PrimaryKey(keys []string) string {
 type Config struct {
 	Mux               string                  `toml:"mux" json:"mux"`
 	ZellijSession     string                  `toml:"zellij_session" json:"zellij_session"`
-	ZellijConfigPath  string                  `toml:"zellij_config_path" json:"zellij_config_path"`
 	DefaultPreset     string                  `toml:"default_preset" json:"default_preset"`
 	DefaultVisibility string                  `toml:"default_visibility" json:"default_visibility"`
 	Organization      string                  `toml:"organization,omitempty" json:"organization,omitempty"`
@@ -277,7 +246,6 @@ type Config struct {
 	Repos             []RepoConfig            `toml:"repos" json:"repos"`
 	Presets           map[string]PresetConfig `toml:"presets" json:"presets"`
 	Keybindings       KeybindingsConfig       `toml:"keybindings" json:"keybindings"`
-	ZellijKeybindings ZellijKeybindingsConfig `toml:"zellij_keybindings" json:"zellij_keybindings"`
 }
 
 // ConfigPath returns the active config.toml path.
@@ -296,12 +264,6 @@ func DataDir() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".local", "share", "delta-mux")
-}
-
-// DefaultZellijConfigPath returns the dedicated Zellij KDL config path.
-func DefaultZellijConfigPath() string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "delta-mux", "zellij.kdl")
 }
 
 // ExpandHome expands a leading ~ or ~/ using the current user's home directory.
@@ -327,7 +289,6 @@ func DefaultConfig() Config {
 	return Config{
 		Mux:               "zellij",
 		ZellijSession:     "delta-mux",
-		ZellijConfigPath:  DefaultZellijConfigPath(),
 		DefaultPreset:     "agy",
 		DefaultVisibility: "private",
 		Repos:             []RepoConfig{},
@@ -348,8 +309,7 @@ func DefaultConfig() Config {
 				ForkCommand: "",
 			},
 		},
-		Keybindings:       DefaultKeybindings(),
-		ZellijKeybindings: DefaultZellijKeybindings(),
+		Keybindings: DefaultKeybindings(),
 	}
 }
 
@@ -380,9 +340,6 @@ func LoadFrom(path string) (Config, error) {
 	if strings.TrimSpace(fileCfg.ZellijSession) != "" {
 		cfg.ZellijSession = strings.TrimSpace(fileCfg.ZellijSession)
 	}
-	if strings.TrimSpace(fileCfg.ZellijConfigPath) != "" {
-		cfg.ZellijConfigPath = ExpandHome(fileCfg.ZellijConfigPath)
-	}
 	if strings.TrimSpace(fileCfg.DefaultPreset) != "" {
 		cfg.DefaultPreset = strings.TrimSpace(fileCfg.DefaultPreset)
 	}
@@ -409,7 +366,6 @@ func LoadFrom(path string) (Config, error) {
 		cfg.Presets[name] = preset
 	}
 	cfg.Keybindings = fileCfg.Keybindings.WithDefaults()
-	cfg.ZellijKeybindings = fileCfg.ZellijKeybindings.WithDefaults()
 	return cfg, nil
 }
 
@@ -520,13 +476,6 @@ left = ["h", "left"]
 right = ["l", "right"]
 toggle_group = ["space"]
 quit = ["q", "esc"]
-
-# Customize global Zellij shortcuts (run 'delta-mux config sync-zellij' to apply to zellij.kdl):
-[zellij_keybindings]
-toggle_tui = ["Alt w", 'Ctrl \']
-prev_tab = ["Alt ["]
-next_tab = ["Alt ]"]
-unlock_mode = ["Alt g"]
 `
 }
 
@@ -560,10 +509,6 @@ func SaveTo(path string, cfg Config) error {
 	if cfg.ZellijSession == "" {
 		cfg.ZellijSession = "delta-mux"
 	}
-	cfg.ZellijConfigPath = strings.TrimSpace(cfg.ZellijConfigPath)
-	if cfg.ZellijConfigPath == "" {
-		cfg.ZellijConfigPath = DefaultZellijConfigPath()
-	}
 	cfg.DefaultVisibility = strings.TrimSpace(cfg.DefaultVisibility)
 	if cfg.DefaultVisibility == "" {
 		cfg.DefaultVisibility = "private"
@@ -593,7 +538,6 @@ func SaveTo(path string, cfg Config) error {
 		return fmt.Errorf("default_preset %q does not exist in presets", cfg.DefaultPreset)
 	}
 	cfg.Keybindings = cfg.Keybindings.WithDefaults()
-	cfg.ZellijKeybindings = cfg.ZellijKeybindings.WithDefaults()
 
 	var buf bytes.Buffer
 	buf.WriteString("# delta-mux configuration\n")

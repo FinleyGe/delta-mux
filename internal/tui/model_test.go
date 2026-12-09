@@ -314,7 +314,7 @@ func TestModelKeyTransitions(t *testing.T) {
 		t.Fatalf("expected modalHelp after '?', got %v", m.modal)
 	}
 	vHelp := m.View()
-	if !strings.Contains(vHelp, "Keyboard Shortcuts") || !strings.Contains(vHelp, "Worktree Actions") || !strings.Contains(vHelp, "Zellij Global") {
+	if !strings.Contains(vHelp, "Keyboard Shortcuts") || !strings.Contains(vHelp, "Worktree Actions") || !strings.Contains(vHelp, `default_mode "locked"`) {
 		t.Fatalf("expected shortcuts help modal content, got:\n%s", vHelp)
 	}
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
