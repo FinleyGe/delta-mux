@@ -24,8 +24,17 @@ func TestDefaultAndLoadMissing(t *testing.T) {
 	if _, ok := cfg.Presets["claude"]; !ok {
 		t.Fatal("expected claude preset")
 	}
+	if _, ok := cfg.Presets["codex"]; !ok {
+		t.Fatal("expected codex preset")
+	}
 	if _, ok := cfg.Presets["shell"]; !ok {
 		t.Fatal("expected shell preset")
+	}
+	if cfg.EffectiveResumePolicy() != "ask" {
+		t.Fatalf("expected default resume_policy=ask, got %q", cfg.EffectiveResumePolicy())
+	}
+	if cfg.Presets["agy"].ResumeCommand == "" || cfg.Presets["claude"].ResumeCommand == "" || cfg.Presets["codex"].ResumeCommand == "" {
+		t.Fatalf("expected built-in resume commands, got %+v", cfg.Presets)
 	}
 }
 
@@ -212,5 +221,61 @@ toggle_tui = ["Alt t"]
 	}
 	if !MatchKey("ctrl+u", reloaded.Keybindings.Unmount) {
 		t.Fatalf("round-trip lost custom keybindings: %+v", reloaded.Keybindings)
+	}
+}
+
+func TestResumeConfigMigrationAndResolution(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	// Legacy config defining [presets.agy] without resume_command.
+	legacy := `
+resume_policy = "last"
+
+[presets.agy]
+description = "Antigravity CLI"
+command = "agy --fast"
+
+[presets.myagent]
+description = "Custom Agent"
+command = "myagent"
+resume_command = "myagent --continue-id $WT_SESSION_ID"
+`
+	if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFrom(path)
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if cfg.EffectiveResumePolicy() != "last" {
+		t.Fatalf("expected resume_policy=last, got %q", cfg.EffectiveResumePolicy())
+	}
+	// Built-in agy resume_command should be inherited when omitted in legacy config.
+	if cfg.Presets["agy"].ResumeCommand != "agy -r $WT_SESSION_ID" {
+		t.Fatalf("expected inherited agy resume_command, got %q", cfg.Presets["agy"].ResumeCommand)
+	}
+	if !MatchKey("R", cfg.Keybindings.Resume) {
+		t.Fatalf("expected default resume keybinding R, got %+v", cfg.Keybindings.Resume)
+	}
+
+	gotAgy, err := cfg.ResolveResumeCommand("agy", "agy", "abc-123")
+	if err != nil || gotAgy != "agy -r 'abc-123'" {
+		t.Fatalf("ResolveResumeCommand agy = (%q, %v)", gotAgy, err)
+	}
+	gotCodex, err := cfg.ResolveResumeCommand("codex", "shell", "01a0-xyz")
+	if err != nil || gotCodex != "codex resume '01a0-xyz'" {
+		t.Fatalf("ResolveResumeCommand codex = (%q, %v)", gotCodex, err)
+	}
+	gotCustom, err := cfg.ResolveResumeCommand("myagent", "myagent", "sess-99")
+	if err != nil || gotCustom != "myagent --continue-id 'sess-99'" {
+		t.Fatalf("ResolveResumeCommand custom = (%q, %v)", gotCustom, err)
+	}
+	if _, err := cfg.ResolveResumeCommand("unknown-agent", "shell", "sess-1"); err == nil {
+		t.Fatal("expected error for unknown agent without resume_command")
+	}
+
+	bad := cfg
+	bad.ResumePolicy = "invalid"
+	if err := SaveTo(path, bad); err == nil {
+		t.Fatal("expected error saving invalid resume_policy")
 	}
 }

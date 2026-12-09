@@ -725,3 +725,132 @@ func TestEmptyLoadingAndErrorStates(t *testing.T) {
 		t.Fatalf("expected 'Syncing Delta...' badge in header when Syncing=true, got:\n%s", vSyncing)
 	}
 }
+
+func TestResumeModalAndSmartEnterAndSettings(t *testing.T) {
+	now := time.Now().UTC()
+	sessions := []store.AgentSession{
+		{ID: "agy-aaaa1111", Agent: "agy", Title: "实现 session resume 交互", MountDir: "/tmp/m/a", UpdatedAt: now.Add(-3 * time.Minute)},
+		{ID: "codex-bbbb2222", Agent: "codex", Title: "Add codex shim", MountDir: "/tmp/m/a", UpdatedAt: now.Add(-1 * time.Hour)},
+	}
+
+	// 1. Resume modal selection, quick select, new, and view rendering.
+	nv := daemon.NodeView{
+		Node: store.WorktreeNode{
+			ID:       "wt_res",
+			Name:     "Resume Feature",
+			RepoName: "delta-mux",
+			Preset:   "agy",
+			MountDir: "/tmp/m/a",
+		},
+		Mounted:      true,
+		TabOpen:      false,
+		SessionCount: len(sessions),
+	}
+	rm := initResumeModal(nv, sessions, "agy", true)
+	v := rm.view()
+	if !strings.Contains(v, "Resume Agent Session") || !strings.Contains(v, "实现 session resume 交互") || !strings.Contains(v, "[codex") {
+		t.Fatalf("unexpected resume modal view:\n%s", v)
+	}
+	rm.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	act := rm.update(tea.KeyMsg{Type: tea.KeyEnter})
+	if act.kind != resumeActionResume || act.sessionID != "codex-bbbb2222" || act.agent != "codex" {
+		t.Fatalf("expected resume codex-bbbb2222, got %+v", act)
+	}
+	if actNew := rm.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}}); actNew.kind != resumeActionNew {
+		t.Fatalf("expected resumeActionNew on 'n', got %+v", actNew)
+	}
+	if actQuick := rm.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}}); actQuick.kind != resumeActionResume || actQuick.sessionID != "agy-aaaa1111" {
+		t.Fatalf("expected quick-select 1 -> agy-aaaa1111, got %+v", actQuick)
+	}
+
+	// 2. Model integration: Detail pane shows Sessions count, 'R' on unmounted node shows toast,
+	// 'R' on mounted node triggers session fetch, and sessionsLoadedMsg opens modalResume.
+	unmountedNV := nv
+	unmountedNV.Node.ID = "wt_unm"
+	unmountedNV.Node.Name = "Unmounted"
+	unmountedNV.Mounted = false
+	unmountedNV.SessionCount = 0
+
+	m := New(Options{})
+	m.width = 120
+	m.height = 36
+	updated, _ := m.Update(stateLoadedMsg{
+		state: daemon.StateSnapshot{
+			DefaultPreset: "agy",
+			ResumePolicy:  "ask",
+			Presets:       config.DefaultConfig().Presets,
+			PresetOrder:   []string{"agy", "claude", "codex", "shell"},
+			Nodes:         []daemon.NodeView{nv, unmountedNV},
+		},
+	})
+	m = updated.(Model)
+	detailView := m.View()
+	if !strings.Contains(detailView, "2 resumable") || !strings.Contains(detailView, "R resume") {
+		t.Fatalf("expected session count in detail pane and R resume in footer:\n%s", detailView)
+	}
+
+	// Smart Enter on mounted + closed tab with resume_policy=ask triggers session check (busy=true).
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if !m.busy || !strings.Contains(m.busyLabel, "Checking sessions") || cmd == nil {
+		t.Fatalf("expected smart Enter to check sessions, got busy=%v label=%q", m.busy, m.busyLabel)
+	}
+	// Receiving sessionsLoadedMsg with sessions opens modalResume.
+	updated, _ = m.Update(sessionsLoadedMsg{
+		node:             nv,
+		resp:             daemon.SessionsResponse{NodeID: nv.Node.ID, NodeName: nv.Node.Name, Mounted: true, Sessions: sessions},
+		autoFocusIfEmpty: true,
+	})
+	m = updated.(Model)
+	if m.modal != modalResume {
+		t.Fatalf("expected modalResume after sessionsLoadedMsg with sessions, got %v", m.modal)
+	}
+	// Esc closes modalResume.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if m.modal != modalNone {
+		t.Fatalf("expected modalNone after Esc, got %v", m.modal)
+	}
+
+	// Receiving sessionsLoadedMsg with 0 sessions and autoFocusIfEmpty=true falls straight through to Opening.
+	updated, _ = m.Update(sessionsLoadedMsg{
+		node:             nv,
+		resp:             daemon.SessionsResponse{NodeID: nv.Node.ID, NodeName: nv.Node.Name, Mounted: true, Sessions: nil},
+		autoFocusIfEmpty: true,
+	})
+	m = updated.(Model)
+	if m.modal != modalNone || !m.busy || !strings.Contains(m.busyLabel, "Opening") {
+		t.Fatalf("expected auto-focus when 0 sessions, got modal=%v busy=%v label=%q", m.modal, m.busy, m.busyLabel)
+	}
+	m.busy = false
+
+	// Pressing 'R' on unmounted node shows toast without crashing.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	m = updated.(Model)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+	m = updated.(Model)
+	if !m.toastErr || !strings.Contains(m.toast, "not mounted") {
+		t.Fatalf("expected not-mounted toast on 'R', got err=%v toast=%q", m.toastErr, m.toast)
+	}
+
+	// 3. Settings modal preserves ResumeCommand and ResumePolicy.
+	sm := initSettingsModal(m.state)
+	// Navigate to focus=4 (Resume Command) -> focus=5 (Resume Policy) and cycle ask -> last.
+	for i := 0; i < 5; i++ {
+		sm.update(tea.KeyMsg{Type: tea.KeyTab})
+	}
+	if sm.focus != 5 {
+		t.Fatalf("expected focus=5 (Resume Policy), got %d", sm.focus)
+	}
+	sm.update(tea.KeyMsg{Type: tea.KeyRight})
+	req := sm.request()
+	if req.ResumePolicy != "last" {
+		t.Fatalf("expected ResumePolicy=last, got %q", req.ResumePolicy)
+	}
+	if req.Presets["agy"].ResumeCommand != "agy -r $WT_SESSION_ID" {
+		t.Fatalf("expected agy ResumeCommand preserved, got %q", req.Presets["agy"].ResumeCommand)
+	}
+	if sv := sm.view(); !strings.Contains(sv, "Resume Command") || !strings.Contains(sv, "Resume Policy") {
+		t.Fatalf("expected Resume Command & Resume Policy in settings view:\n%s", sv)
+	}
+}

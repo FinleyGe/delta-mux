@@ -23,16 +23,18 @@ type RepoConfig struct {
 
 // PresetConfig defines an agent or shell startup script for worktree tabs.
 type PresetConfig struct {
-	Description string            `toml:"description,omitempty" json:"description,omitempty"`
-	Command     string            `toml:"command,omitempty" json:"command,omitempty"`
-	ForkCommand string            `toml:"fork_command,omitempty" json:"fork_command,omitempty"`
-	Env         map[string]string `toml:"env,omitempty" json:"env,omitempty"`
+	Description   string            `toml:"description,omitempty" json:"description,omitempty"`
+	Command       string            `toml:"command,omitempty" json:"command,omitempty"`
+	ForkCommand   string            `toml:"fork_command,omitempty" json:"fork_command,omitempty"`
+	ResumeCommand string            `toml:"resume_command,omitempty" json:"resume_command,omitempty"`
+	Env           map[string]string `toml:"env,omitempty" json:"env,omitempty"`
 }
 
 // KeybindingsConfig defines customizable TUI main-view shortcuts.
 // Each field accepts one or more key names (e.g. ["s", ","], ["space", "left", "right"], ["ctrl+r"]).
 type KeybindingsConfig struct {
 	Focus        []string `toml:"focus" json:"focus"`
+	Resume       []string `toml:"resume" json:"resume"`
 	New          []string `toml:"new" json:"new"`
 	Fork         []string `toml:"fork" json:"fork"`
 	Diff         []string `toml:"diff" json:"diff"`
@@ -62,6 +64,7 @@ type KeybindingsConfig struct {
 func DefaultKeybindings() KeybindingsConfig {
 	return KeybindingsConfig{
 		Focus:        []string{"enter"},
+		Resume:       []string{"R"},
 		New:          []string{"n"},
 		Fork:         []string{"f"},
 		Diff:         []string{"d"},
@@ -110,6 +113,7 @@ func (k KeybindingsConfig) WithDefaults() KeybindingsConfig {
 	d := DefaultKeybindings()
 	return KeybindingsConfig{
 		Focus:        mergeKeySlice(d.Focus, k.Focus),
+		Resume:       mergeKeySlice(d.Resume, k.Resume),
 		New:          mergeKeySlice(d.New, k.New),
 		Fork:         mergeKeySlice(d.Fork, k.Fork),
 		Diff:         mergeKeySlice(d.Diff, k.Diff),
@@ -242,10 +246,23 @@ type Config struct {
 	DefaultPreset     string                  `toml:"default_preset" json:"default_preset"`
 	DefaultVisibility string                  `toml:"default_visibility" json:"default_visibility"`
 	Organization      string                  `toml:"organization,omitempty" json:"organization,omitempty"`
-	Theme             string                  `toml:"theme,omitempty" json:"theme,omitempty"` // "auto", "light", or "dark"
+	Theme             string                  `toml:"theme,omitempty" json:"theme,omitempty"`                 // "auto", "light", or "dark"
+	ResumePolicy      string                  `toml:"resume_policy,omitempty" json:"resume_policy,omitempty"` // "ask" (default), "last", or "new"
 	Repos             []RepoConfig            `toml:"repos" json:"repos"`
 	Presets           map[string]PresetConfig `toml:"presets" json:"presets"`
 	Keybindings       KeybindingsConfig       `toml:"keybindings" json:"keybindings"`
+}
+
+// EffectiveResumePolicy returns the normalized resume policy ("ask", "last", or "new").
+func (c Config) EffectiveResumePolicy() string {
+	switch strings.ToLower(strings.TrimSpace(c.ResumePolicy)) {
+	case "last":
+		return "last"
+	case "new":
+		return "new"
+	default:
+		return "ask"
+	}
 }
 
 // ConfigPath returns the active config.toml path.
@@ -291,17 +308,26 @@ func DefaultConfig() Config {
 		ZellijSession:     "delta-mux",
 		DefaultPreset:     "agy",
 		DefaultVisibility: "private",
+		ResumePolicy:      "ask",
 		Repos:             []RepoConfig{},
 		Presets: map[string]PresetConfig{
 			"agy": {
-				Description: "Antigravity CLI",
-				Command:     "agy",
-				ForkCommand: `agy -i "Please read $WT_HANDOFF_FILE and continue the subtask described there."`,
+				Description:   "Antigravity CLI",
+				Command:       "agy",
+				ForkCommand:   `agy -i "Please read $WT_HANDOFF_FILE and continue the subtask described there."`,
+				ResumeCommand: "agy -r $WT_SESSION_ID",
 			},
 			"claude": {
-				Description: "Claude Code CLI",
-				Command:     "claude",
-				ForkCommand: `claude "Read $WT_HANDOFF_FILE and continue the subtask described there."`,
+				Description:   "Claude Code CLI",
+				Command:       "claude",
+				ForkCommand:   `claude "Read $WT_HANDOFF_FILE and continue the subtask described there."`,
+				ResumeCommand: "claude -r $WT_SESSION_ID",
+			},
+			"codex": {
+				Description:   "OpenAI Codex CLI",
+				Command:       "codex",
+				ForkCommand:   `codex "Read $WT_HANDOFF_FILE and continue the subtask described there."`,
+				ResumeCommand: "codex resume $WT_SESSION_ID",
 			},
 			"shell": {
 				Description: "Interactive Login Shell",
@@ -352,6 +378,12 @@ func LoadFrom(path string) (Config, error) {
 	if strings.TrimSpace(fileCfg.Theme) != "" {
 		cfg.Theme = strings.ToLower(strings.TrimSpace(fileCfg.Theme))
 	}
+	if rp := strings.ToLower(strings.TrimSpace(fileCfg.ResumePolicy)); rp != "" {
+		switch rp {
+		case "ask", "last", "new":
+			cfg.ResumePolicy = rp
+		}
+	}
 	if len(fileCfg.Repos) > 0 {
 		cfg.Repos = make([]RepoConfig, 0, len(fileCfg.Repos))
 		for _, r := range fileCfg.Repos {
@@ -363,10 +395,79 @@ func LoadFrom(path string) (Config, error) {
 		}
 	}
 	for name, preset := range fileCfg.Presets {
+		if base, ok := cfg.Presets[name]; ok && strings.TrimSpace(preset.ResumeCommand) == "" && strings.TrimSpace(base.ResumeCommand) != "" {
+			if strings.TrimSpace(preset.Command) == "" || commandBinaryBase(preset.Command) == commandBinaryBase(base.Command) {
+				preset.ResumeCommand = base.ResumeCommand
+			}
+		}
 		cfg.Presets[name] = preset
 	}
 	cfg.Keybindings = fileCfg.Keybindings.WithDefaults()
 	return cfg, nil
+}
+
+func commandBinaryBase(cmdStr string) string {
+	fields := strings.Fields(strings.TrimSpace(cmdStr))
+	for _, tok := range fields {
+		if eq := strings.IndexByte(tok, '='); eq > 0 && !strings.HasPrefix(tok, "-") {
+			continue
+		}
+		return filepath.Base(tok)
+	}
+	return ""
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// ResolveResumeCommand builds the shell command to resume sessionID for agent.
+// Precedence: [presets.<agent>].resume_command -> matching [presets.<nodePreset>].resume_command -> built-in default for agy/claude/codex.
+func (c Config) ResolveResumeCommand(agent, nodePreset, sessionID string) (string, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return "", fmt.Errorf("session id is required")
+	}
+	agent = strings.ToLower(strings.TrimSpace(agent))
+	nodePreset = strings.TrimSpace(nodePreset)
+
+	var tmpl string
+	if agent != "" {
+		if p, ok := c.Presets[agent]; ok && strings.TrimSpace(p.ResumeCommand) != "" {
+			tmpl = strings.TrimSpace(p.ResumeCommand)
+		}
+	}
+	if tmpl == "" && nodePreset != "" {
+		if p, ok := c.Presets[nodePreset]; ok && strings.TrimSpace(p.ResumeCommand) != "" {
+			if agent == "" || strings.EqualFold(nodePreset, agent) || strings.EqualFold(commandBinaryBase(p.Command), agent) {
+				tmpl = strings.TrimSpace(p.ResumeCommand)
+			}
+		}
+	}
+	if tmpl == "" {
+		switch agent {
+		case "agy":
+			tmpl = "agy -r $WT_SESSION_ID"
+		case "claude":
+			tmpl = "claude -r $WT_SESSION_ID"
+		case "codex":
+			tmpl = "codex resume $WT_SESSION_ID"
+		default:
+			if agent == "" {
+				agent = nodePreset
+			}
+			return "", fmt.Errorf("no resume_command configured for %q (set [presets.%s].resume_command in config.toml)", agent, agent)
+		}
+	}
+
+	quoted := shellSingleQuote(sessionID)
+	replaced := strings.ReplaceAll(tmpl, "${WT_SESSION_ID}", quoted)
+	replaced = strings.ReplaceAll(replaced, "$WT_SESSION_ID", quoted)
+	if replaced == tmpl {
+		// Template didn't reference $WT_SESSION_ID; append session ID as final argument.
+		replaced = tmpl + " " + quoted
+	}
+	return replaced, nil
 }
 
 // PresetNames returns sorted preset names with DefaultPreset first.
@@ -426,6 +527,7 @@ mux = "zellij"
 zellij_session = "delta-mux"
 default_preset = "agy"
 default_visibility = "private"
+resume_policy = "ask" # "ask" | "last" | "new"
 
 # Optional favorite repositories shown first in the New Worktree modal:
 # [[repos]]
@@ -439,11 +541,19 @@ default_visibility = "private"
 description = "Antigravity CLI"
 command = "agy"
 fork_command = 'agy -i "Please read $WT_HANDOFF_FILE and continue the subtask described there."'
+resume_command = "agy -r $WT_SESSION_ID"
 
 [presets.claude]
 description = "Claude Code CLI"
 command = "claude"
 fork_command = 'claude "Read $WT_HANDOFF_FILE and continue the subtask described there."'
+resume_command = "claude -r $WT_SESSION_ID"
+
+[presets.codex]
+description = "OpenAI Codex CLI"
+command = "codex"
+fork_command = 'codex "Read $WT_HANDOFF_FILE and continue the subtask described there."'
+resume_command = "codex resume $WT_SESSION_ID"
 
 [presets.shell]
 description = "Interactive Login Shell"
@@ -453,6 +563,7 @@ fork_command = ""
 # Customize TUI shortcuts (any entry accepts one or more keys, e.g. ["s", ","], ["ctrl+u"]):
 [keybindings]
 focus = ["enter"]
+resume = ["R"]
 unmount = ["x"]
 new = ["n"]
 fork = ["f"]
@@ -519,6 +630,12 @@ func SaveTo(path string, cfg Config) error {
 	case "", "auto", "light", "dark":
 	default:
 		return fmt.Errorf("invalid theme %q (must be auto, light, or dark)", cfg.Theme)
+	}
+	cfg.ResumePolicy = strings.ToLower(strings.TrimSpace(cfg.ResumePolicy))
+	switch cfg.ResumePolicy {
+	case "", "ask", "last", "new":
+	default:
+		return fmt.Errorf("invalid resume_policy %q (must be ask, last, or new)", cfg.ResumePolicy)
 	}
 	if len(cfg.Presets) == 0 {
 		cfg.Presets = DefaultConfig().Presets

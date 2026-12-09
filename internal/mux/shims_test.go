@@ -42,7 +42,7 @@ for a in "$@"; do
   printf 'ARG=%s\n' "$a"
 done
 `
-	for _, name := range []string{"agy", "claude"} {
+	for _, name := range []string{"agy", "claude", "codex"} {
 		if err := os.WriteFile(filepath.Join(realBinDir, name), []byte(fakeTool), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -155,6 +155,125 @@ done
 	out = runShim("agy", dir1, []string{"WT_DIRS=" + dir1 + ":" + dir2})
 	if !strings.Contains(out, "ARG="+dir2+"\n") || strings.Contains(out, "ARG="+dir1+"\n") {
 		t.Fatalf("expected WT_DIRS fallback to inject dir2 only:\n%s", out)
+	}
+
+	// 7. codex shim: bare prompt gets --add-dir before prompt; `codex resume <id>` gets --add-dir after `resume`; `codex login` bypasses.
+	out = runShim("codex", dir1, []string{"DELTA_MUX_DIRS_FILE=" + dirsFile}, "fix bug")
+	wantCodexPrompt := strings.Join([]string{
+		"BIN=codex",
+		"ARG=--add-dir",
+		"ARG=" + dir2,
+		"ARG=--add-dir",
+		"ARG=" + dir3,
+		"ARG=fix bug",
+	}, "\n") + "\n"
+	if out != wantCodexPrompt {
+		t.Fatalf("codex prompt:\n got:\n%s\nwant:\n%s", out, wantCodexPrompt)
+	}
+	out = runShim("codex", dir1, []string{"DELTA_MUX_DIRS_FILE=" + dirsFile}, "resume", "01a0-sess")
+	wantCodexResume := strings.Join([]string{
+		"BIN=codex",
+		"ARG=resume",
+		"ARG=--add-dir",
+		"ARG=" + dir2,
+		"ARG=--add-dir",
+		"ARG=" + dir3,
+		"ARG=01a0-sess",
+	}, "\n") + "\n"
+	if out != wantCodexResume {
+		t.Fatalf("codex resume:\n got:\n%s\nwant:\n%s", out, wantCodexResume)
+	}
+	out = runShim("codex", dir1, []string{"DELTA_MUX_DIRS_FILE=" + dirsFile}, "login")
+	if strings.Contains(out, "--add-dir") {
+		t.Fatalf("codex login should bypass --add-dir:\n%s", out)
+	}
+
+	// 8. Interactive resume picker hook via DELTA_MUX_BIN + DELTA_MUX_FORCE_TTY=1.
+	fakeDM := filepath.Join(root, "fake-delta-mux")
+	fakeDMScript := `#!/bin/sh
+printf '%s\n' "${FAKE_PICK_RESULT:-new}"
+`
+	if err := os.WriteFile(fakeDM, []byte(fakeDMScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// agy resume pick
+	out = runShim("agy", dir1, []string{
+		"DELTA_MUX_DIRS_FILE=" + dirsFile,
+		"DELTA_MUX_NODE_ID=wt_1",
+		"DELTA_MUX_BIN=" + fakeDM,
+		"DELTA_MUX_FORCE_TTY=1",
+		"FAKE_PICK_RESULT=resume agy-conv-42",
+	})
+	wantAgyResume := strings.Join([]string{
+		"BIN=agy",
+		"ARG=--add-dir",
+		"ARG=" + dir2,
+		"ARG=--add-dir",
+		"ARG=" + dir3,
+		"ARG=-r",
+		"ARG=agy-conv-42",
+	}, "\n") + "\n"
+	if out != wantAgyResume {
+		t.Fatalf("agy resume pick:\n got:\n%s\nwant:\n%s", out, wantAgyResume)
+	}
+
+	// claude new with pre-registered UUID
+	out = runShim("claude", dir1, []string{
+		"DELTA_MUX_DIRS_FILE=" + dirsFile,
+		"DELTA_MUX_NODE_ID=wt_1",
+		"DELTA_MUX_BIN=" + fakeDM,
+		"DELTA_MUX_FORCE_TTY=1",
+		"FAKE_PICK_RESULT=new 11111111-2222-4333-8444-555555555555",
+	})
+	if !strings.Contains(out, "ARG=--session-id\nARG=11111111-2222-4333-8444-555555555555\n") {
+		t.Fatalf("claude new session-id pick failed:\n%s", out)
+	}
+
+	// codex resume pick inserts --add-dir after `resume`
+	out = runShim("codex", dir1, []string{
+		"DELTA_MUX_DIRS_FILE=" + dirsFile,
+		"DELTA_MUX_NODE_ID=wt_1",
+		"DELTA_MUX_BIN=" + fakeDM,
+		"DELTA_MUX_FORCE_TTY=1",
+		"FAKE_PICK_RESULT=resume codex-99",
+	})
+	wantCodexPick := strings.Join([]string{
+		"BIN=codex",
+		"ARG=resume",
+		"ARG=--add-dir",
+		"ARG=" + dir2,
+		"ARG=--add-dir",
+		"ARG=" + dir3,
+		"ARG=codex-99",
+	}, "\n") + "\n"
+	if out != wantCodexPick {
+		t.Fatalf("codex resume pick:\n got:\n%s\nwant:\n%s", out, wantCodexPick)
+	}
+
+	// cancel exits cleanly without invoking real binary
+	out = runShim("agy", dir1, []string{
+		"DELTA_MUX_DIRS_FILE=" + dirsFile,
+		"DELTA_MUX_NODE_ID=wt_1",
+		"DELTA_MUX_BIN=" + fakeDM,
+		"DELTA_MUX_FORCE_TTY=1",
+		"FAKE_PICK_RESULT=cancel",
+	})
+	if out != "" {
+		t.Fatalf("expected empty output on cancel, got:\n%s", out)
+	}
+
+	// DELTA_MUX_NO_RESUME=1 skips picker even in TTY
+	out = runShim("agy", dir1, []string{
+		"DELTA_MUX_DIRS_FILE=" + dirsFile,
+		"DELTA_MUX_NODE_ID=wt_1",
+		"DELTA_MUX_BIN=" + fakeDM,
+		"DELTA_MUX_FORCE_TTY=1",
+		"DELTA_MUX_NO_RESUME=1",
+		"FAKE_PICK_RESULT=cancel",
+	})
+	if !strings.Contains(out, "BIN=agy\n") {
+		t.Fatalf("expected DELTA_MUX_NO_RESUME=1 to bypass picker:\n%s", out)
 	}
 }
 

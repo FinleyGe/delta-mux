@@ -22,6 +22,17 @@ type AttachedWorktree struct {
 	MountDir    string `json:"mount_dir,omitempty"`
 }
 
+// AgentSession records a resumable agent conversation created inside a mounted worktree directory.
+type AgentSession struct {
+	ID        string    `json:"id"`
+	Agent     string    `json:"agent"`
+	Title     string    `json:"title,omitempty"`
+	MountDir  string    `json:"mount_dir,omitempty"`
+	CreatedAt time.Time `json:"created_at,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+	Source    string    `json:"source,omitempty"`
+}
+
 // WorktreeNode represents one sidebar item in delta-mux.
 // Every item maps 1:1 to a Delta thread and one or more isolated Delta worktree timelines.
 // RepoName/RepoPath/WorktreeRef/MountDir mirror Worktrees[0] (the primary repository) for
@@ -38,6 +49,7 @@ type WorktreeNode struct {
 	OwnerID     string             `json:"owner_id"`
 	MountDir    string             `json:"mount_dir,omitempty"`
 	Worktrees   []AttachedWorktree `json:"worktrees,omitempty"`
+	Sessions    []AgentSession     `json:"sessions,omitempty"`
 	TabName     string             `json:"tab_name,omitempty"`
 	TabID       string             `json:"tab_id,omitempty"`
 	Preset      string             `json:"preset,omitempty"`
@@ -191,11 +203,104 @@ type Store struct {
 	nodes   map[string]WorktreeNode
 }
 
+// DefaultMaxNodeSessions caps how many persisted agent sessions are kept per worktree node.
+const DefaultMaxNodeSessions = 30
+
+// RecordSession upserts sess into n.Sessions, preserving earlier CreatedAt and richer metadata,
+// sorting newest-first by UpdatedAt, and trimming to maxSessions.
+func (n *WorktreeNode) RecordSession(sess AgentSession, maxSessions int) bool {
+	sess.ID = strings.TrimSpace(sess.ID)
+	sess.Agent = strings.ToLower(strings.TrimSpace(sess.Agent))
+	sess.Title = strings.TrimSpace(sess.Title)
+	sess.Source = strings.TrimSpace(sess.Source)
+	if dir := strings.TrimSpace(sess.MountDir); dir != "" {
+		sess.MountDir = filepath.Clean(dir)
+	}
+	if sess.ID == "" || sess.Agent == "" {
+		return false
+	}
+	now := time.Now().UTC()
+	if sess.UpdatedAt.IsZero() {
+		sess.UpdatedAt = now
+	}
+	if sess.CreatedAt.IsZero() {
+		sess.CreatedAt = sess.UpdatedAt
+	}
+	if sess.Source == "" {
+		sess.Source = "recorded"
+	}
+
+	found := false
+	for i := range n.Sessions {
+		cur := &n.Sessions[i]
+		if cur.ID == sess.ID && strings.EqualFold(cur.Agent, sess.Agent) {
+			if sess.Title != "" {
+				cur.Title = sess.Title
+			}
+			if sess.MountDir != "" {
+				cur.MountDir = sess.MountDir
+			}
+			if !cur.CreatedAt.IsZero() && (sess.CreatedAt.IsZero() || cur.CreatedAt.Before(sess.CreatedAt)) {
+				// keep earliest CreatedAt
+			} else if !sess.CreatedAt.IsZero() {
+				cur.CreatedAt = sess.CreatedAt
+			}
+			if sess.UpdatedAt.After(cur.UpdatedAt) || cur.UpdatedAt.IsZero() {
+				cur.UpdatedAt = sess.UpdatedAt
+			}
+			if sess.Source != "" && (cur.Source == "" || cur.Source == "recorded") {
+				cur.Source = sess.Source
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		n.Sessions = append(n.Sessions, sess)
+	}
+
+	sort.Slice(n.Sessions, func(i, j int) bool {
+		ti := n.Sessions[i].UpdatedAt
+		if ti.IsZero() {
+			ti = n.Sessions[i].CreatedAt
+		}
+		tj := n.Sessions[j].UpdatedAt
+		if tj.IsZero() {
+			tj = n.Sessions[j].CreatedAt
+		}
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		if !n.Sessions[i].CreatedAt.Equal(n.Sessions[j].CreatedAt) {
+			return n.Sessions[i].CreatedAt.After(n.Sessions[j].CreatedAt)
+		}
+		return n.Sessions[i].ID < n.Sessions[j].ID
+	})
+
+	if maxSessions <= 0 {
+		maxSessions = DefaultMaxNodeSessions
+	}
+	if len(n.Sessions) > maxSessions {
+		n.Sessions = n.Sessions[:maxSessions]
+	}
+	return true
+}
+
 // NewNodeID returns a short unique identifier like "wt_a1b2c3d4".
 func NewNodeID() string {
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	return "wt_" + hex.EncodeToString(b[:])
+}
+
+// NewUUIDv4 returns a random RFC 4122 version 4 UUID string.
+func NewUUIDv4() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // SocketPath returns a short macOS-safe Unix domain socket path (<104 bytes) derived from dataDir.
@@ -492,6 +597,52 @@ func (s *Store) SetArchived(id string, archived bool) (WorktreeNode, error) {
 	n.Archived = archived
 	n.UpdatedAt = time.Now().UTC()
 	s.nodes[id] = n
+	if err := s.saveLocked(); err != nil {
+		return WorktreeNode{}, err
+	}
+	return n, nil
+}
+
+// RecordSession records or refreshes an AgentSession on the node identified by ref.
+func (s *Store) RecordSession(ref string, sess AgentSession) (WorktreeNode, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return WorktreeNode{}, fmt.Errorf("worktree reference is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var targetID string
+	if _, ok := s.nodes[ref]; ok {
+		targetID = ref
+	} else {
+		for id, n := range s.nodes {
+			if n.ThreadID == ref || n.TabName == ref {
+				targetID = id
+				break
+			}
+		}
+		if targetID == "" {
+			lower := strings.ToLower(ref)
+			for id, n := range s.nodes {
+				if strings.ToLower(n.Name) == lower {
+					targetID = id
+					if !n.Archived {
+						break
+					}
+				}
+			}
+		}
+	}
+	if targetID == "" {
+		return WorktreeNode{}, fmt.Errorf("worktree %q not found", ref)
+	}
+	n := s.nodes[targetID]
+	if !n.RecordSession(sess, DefaultMaxNodeSessions) {
+		return WorktreeNode{}, fmt.Errorf("session id and agent are required")
+	}
+	n.UpdatedAt = time.Now().UTC()
+	s.nodes[targetID] = n
 	if err := s.saveLocked(); err != nil {
 		return WorktreeNode{}, err
 	}

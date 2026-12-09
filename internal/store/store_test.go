@@ -1,9 +1,12 @@
 package store
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
+	"time"
 )
 
 func TestStoreCRUDAndPersistence(t *testing.T) {
@@ -128,6 +131,101 @@ func TestWorktreeNodeMultiRepoHelpers(t *testing.T) {
 	}
 	if got := two.RepoSummary(); got != "agy-delta + delta-mux" {
 		t.Fatalf("2-repo RepoSummary = %q", got)
+	}
+}
+
+func TestRecordSessionPersistenceAndOrdering(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	node, err := s.Upsert(WorktreeNode{
+		Name:     "Resume Test",
+		RepoName: "delta-mux",
+		ThreadID: "th_resume_1",
+		MountDir: "/tmp/mnt/delta-mux",
+	})
+	if err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	t1 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(5 * time.Minute)
+	t3 := t1.Add(10 * time.Minute)
+
+	if _, err := s.RecordSession(node.ID, AgentSession{
+		ID:        "sess-1",
+		Agent:     "AGY",
+		Title:     "First chat",
+		MountDir:  "/tmp/mnt/delta-mux/",
+		CreatedAt: t1,
+		UpdatedAt: t1,
+	}); err != nil {
+		t.Fatalf("RecordSession 1: %v", err)
+	}
+	if _, err := s.RecordSession(node.ThreadID, AgentSession{
+		ID:        "sess-2",
+		Agent:     "claude",
+		Title:     "Second chat",
+		MountDir:  "/tmp/mnt/delta-mux",
+		CreatedAt: t2,
+		UpdatedAt: t2,
+	}); err != nil {
+		t.Fatalf("RecordSession 2: %v", err)
+	}
+	// Touch sess-1 with newer timestamp and empty title -> should preserve existing title & earliest CreatedAt.
+	updated, err := s.RecordSession(node.ID, AgentSession{
+		ID:        "sess-1",
+		Agent:     "agy",
+		UpdatedAt: t3,
+	})
+	if err != nil {
+		t.Fatalf("RecordSession touch: %v", err)
+	}
+	if len(updated.Sessions) != 2 {
+		t.Fatalf("expected 2 deduplicated sessions, got %+v", updated.Sessions)
+	}
+	if updated.Sessions[0].ID != "sess-1" || updated.Sessions[0].Title != "First chat" || !updated.Sessions[0].CreatedAt.Equal(t1) || !updated.Sessions[0].UpdatedAt.Equal(t3) {
+		t.Fatalf("unexpected top session after touch: %+v", updated.Sessions[0])
+	}
+	if updated.Sessions[0].MountDir != "/tmp/mnt/delta-mux" {
+		t.Fatalf("expected cleaned MountDir, got %q", updated.Sessions[0].MountDir)
+	}
+
+	// Verify persistence round-trip.
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	got, ok := s2.Get(node.ID)
+	if !ok || len(got.Sessions) != 2 || got.Sessions[0].ID != "sess-1" {
+		t.Fatalf("persisted sessions mismatch: %+v", got.Sessions)
+	}
+
+	// Verify trimming cap.
+	var capNode WorktreeNode
+	for i := 0; i < 40; i++ {
+		capNode.RecordSession(AgentSession{
+			ID:        fmt.Sprintf("s-%02d", i),
+			Agent:     "codex",
+			UpdatedAt: t1.Add(time.Duration(i) * time.Minute),
+		}, 10)
+	}
+	if len(capNode.Sessions) != 10 || capNode.Sessions[0].ID != "s-39" || capNode.Sessions[9].ID != "s-30" {
+		t.Fatalf("unexpected capped sessions: len=%d first=%v last=%v", len(capNode.Sessions), capNode.Sessions[0].ID, capNode.Sessions[len(capNode.Sessions)-1].ID)
+	}
+}
+
+func TestNewUUIDv4(t *testing.T) {
+	re := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	u1 := NewUUIDv4()
+	u2 := NewUUIDv4()
+	if !re.MatchString(u1) || !re.MatchString(u2) {
+		t.Fatalf("invalid UUIDv4 format: %q / %q", u1, u2)
+	}
+	if u1 == u2 {
+		t.Fatalf("expected unique UUIDs, got duplicate %q", u1)
 	}
 }
 

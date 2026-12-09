@@ -15,7 +15,8 @@
 ## 核心特性
 
 - **1 条目 = 1 独立 Delta Worktree**：无论是根工作区还是 Fork 出来的子任务（`delta thread fork --subthread`，绝不使用 `--shared-worktrees`），每个条目都拥有独立的时间线与本地挂载目录，并行开发互不串改。
-- **零记忆成本的多项目（Multi-Repo）Worktree**：一个任务可以同时挂载多个仓库（创建时 `n` 多选，或随时按 `P` 动态挂载/卸载）。在 Tab 内直接 `cd <仓库名>` 即可秒切目录（Tab 级 `CDPATH`）；直接运行 `agy` / `claude` 会通过 shim 自动为其余挂载仓库注入 `--add-dir`（增删仓库实时生效）；也可以在 TUI 中按 `P` → `Enter` 直接在目标项目目录中打开分屏 Pane。
+- **零记忆成本的多项目（Multi-Repo）Worktree**：一个任务可以同时挂载多个仓库（创建时 `n` 多选，或随时按 `P` 动态挂载/卸载）。在 Tab 内直接 `cd <仓库名>` 即可秒切目录（Tab 级 `CDPATH`）；直接运行 `agy` / `claude` / `codex` 会通过 shim 自动为其余挂载仓库注入 `--add-dir`（增删仓库实时生效）；也可以在 TUI 中按 `P` → `Enter` 直接在目标项目目录中打开分屏 Pane。
+- **多会话 Agent 恢复（`agy`、`claude`、`codex` + 自定义预设）**：在工作区 Tab 内再次直接运行 `agy` / `claude` / `codex`，或在 TUI 中重新打开已关闭的 Tab / 按 `R`，均可从当前挂载工作区的历史对话列表中选择恢复或开启新对话。支持通过 `resume_policy`（`"ask"` / `"last"` / `"new"`）和 `[presets.<name>].resume_command` 自定义扩展。
 - **类 Delta 分层可折叠侧边栏**：支持按 **Tag**（`Feat`、`Perf`、`Untagged`）或 **Repo** 分组（`g` 切换），支持分层级导航（`j/k` 同级移动，`h/l` 进入/返回父子层级）、实时多仓库 Git 变更状态以及模糊搜索（`/`）。
 - **可配置的 Agent 预设与自动 Fork Handoff**：在 `~/.config/delta-mux/config.toml` 中自定义启动预设（`agy`、`claude`、`codex`、`shell` 或任意脚本）及仓库级默认配置。Fork 子工作区时自动生成 `handoff.md`（包含父线程摘要、`git diff --stat` 与子任务提示词），并通过 `$WT_HANDOFF_FILE` 传递给 Agent。
 - **合并前彩色 Diff 预览与冲突自动交接**：按 `d` 在 TUI 内直接预览 `delta worktree diff --merge` 彩色差异；按 `m` 合并回父工作区，若出现冲突会自动将现成的冲突解决提示词复制到剪贴板（`pbcopy`）并跳转到父工作区 Tab。
@@ -69,7 +70,8 @@ delta-mux
 | --- | --- |
 | `j` / `k` / `↑` / `↓` | 在当前层级内上下移动（分组、根工作区或子工作区） |
 | `h` / `l` / `←` / `→` | 返回父级（或折叠分组）/ 展开并进入子级 |
-| `Enter` | 聚焦/打开所选工作区的 Zellij Tab（或展开/折叠分组） |
+| `Enter` | 聚焦/打开所选工作区的 Zellij Tab（Tab 已关闭且有历史会话时提示选择恢复） |
+| `R` | 选择并恢复当前已挂载工作区的历史 Agent 会话（若 Tab 已打开则在新 Pane 中恢复） |
 | `n` | 新建根工作区（支持同时勾选多个仓库） |
 | `f` | Fork 当前工作区为独立子工作区，并自动生成 `handoff.md` |
 | `P` | 管理/切换已挂载项目（`Enter` 打开项目分屏 Pane，`d` 卸载，`Tab` 挂载新项目） |
@@ -134,6 +136,8 @@ delta-mux archive oauth-pkce                                  # 优雅卸载并�
 delta-mux unarchive oauth-pkce                                # 恢复已归档工作区并重新挂载
 delta-mux open oauth-pkce                                     # 在 Delta Desktop 中打开线程
 delta-mux adopt <thread-id> [--name <name>] [--tag <tag>]     # 接管已有的 Delta 线程
+delta-mux resume oauth-pkce [--session <id>] [--agent <name>] # 恢复当前挂载工作区的历史会话
+delta-mux session list oauth-pkce [--agent agy] [--json]      # 查看当前挂载工作区的可恢复会话列表
 delta-mux completion <zsh|bash|fish>                          # 生成 Shell 命令行补全脚本
 delta-mux doctor                                              # 检查 delta、zellij、配置与守护进程状态
 ```
@@ -161,6 +165,7 @@ delta-mux completion fish > ~/.config/fish/completions/delta-mux.fish
 mux = "zellij"
 zellij_session = "delta-mux"
 default_preset = "agy"
+resume_policy = "ask" # "ask" | "last" | "new"
 
 [[repos]]
 name = "my-api"
@@ -178,11 +183,19 @@ default_tag = "Feat"
 description = "Antigravity CLI"
 command = "agy"
 fork_command = 'agy -i "Please read $WT_HANDOFF_FILE and continue the subtask described there."'
+resume_command = "agy -r $WT_SESSION_ID"
 
 [presets.claude]
 description = "Claude Code CLI"
 command = "claude"
 fork_command = 'claude "Read $WT_HANDOFF_FILE and continue the subtask described there."'
+resume_command = "claude -r $WT_SESSION_ID"
+
+[presets.codex]
+description = "OpenAI Codex CLI"
+command = "codex"
+fork_command = 'codex "Read $WT_HANDOFF_FILE and continue the subtask described there."'
+resume_command = "codex resume $WT_SESSION_ID"
 
 [presets.shell]
 description = "Interactive Login Shell"
@@ -192,6 +205,7 @@ fork_command = ""
 # 所有 TUI 快捷键均可自定义（运行 `delta-mux config show` 查看全部键位）：
 [keybindings]
 focus = ["enter"]
+resume = ["R"]
 unmount = ["x"]
 settings = ["s", ","]
 help = ["?"]

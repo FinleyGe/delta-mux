@@ -142,6 +142,32 @@ func TestWriteLauncherScriptEnvContract(t *testing.T) {
 			t.Fatalf("launcher script leaked %q:\n%s", forbidden, script)
 		}
 	}
+
+	// Verify DeltaMuxBin export and scoped SkipResumePrompt (applies to initial cmd only, not trailing interactive shell).
+	noResumePath, err := drv.WriteLauncherScript(TabSpec{
+		NodeID:           "wt_no_resume",
+		TabName:          "FastGPT/New",
+		WorkDir:          dir,
+		Command:          "agy",
+		ShimDir:          filepath.Join(dir, "shims"),
+		ShellInitDir:     filepath.Join(dir, "shell"),
+		DeltaMuxBin:      "/usr/local/bin/delta-mux",
+		SkipResumePrompt: true,
+	})
+	if err != nil {
+		t.Fatalf("WriteLauncherScript SkipResumePrompt failed: %v", err)
+	}
+	noResumeRaw, _ := os.ReadFile(noResumePath)
+	noResumeScript := string(noResumeRaw)
+	if !strings.Contains(noResumeScript, "export DELTA_MUX_BIN='/usr/local/bin/delta-mux'") {
+		t.Fatalf("expected DELTA_MUX_BIN export:\n%s", noResumeScript)
+	}
+	if strings.Contains(noResumeScript, "export DELTA_MUX_NO_RESUME=") {
+		t.Fatalf("DELTA_MUX_NO_RESUME must NOT be exported to trailing shell:\n%s", noResumeScript)
+	}
+	if !strings.Contains(noResumeScript, "DELTA_MUX_NO_RESUME=1 ") {
+		t.Fatalf("expected inline DELTA_MUX_NO_RESUME=1 on initial command:\n%s", noResumeScript)
+	}
 }
 
 func TestAttachCommandDoesNotInjectConfig(t *testing.T) {

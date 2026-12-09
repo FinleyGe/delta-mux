@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -65,6 +66,10 @@ func run(args []string) error {
 		return cmdOpen(args[1:])
 	case "adopt":
 		return cmdAdopt(args[1:])
+	case "session", "sessions":
+		return cmdSession(args[1:])
+	case "resume":
+		return cmdResume(args[1:])
 	case "config":
 		return cmdConfig(args[1:])
 	case "completion":
@@ -109,6 +114,10 @@ Worktree commands (every item = 1 isolated Delta thread with 1+ attached repos):
   delta-mux unarchive <target>     Restore archived worktree & remount
   delta-mux open <target>          Open worktree thread in Delta Desktop
   delta-mux adopt <thread-id> [--name <name>] [--tag <tag>] [--preset <p>]
+  delta-mux resume <target> [--session <id>] [--agent <name>] [--last]
+  delta-mux session list <target> [--agent <name>] [--json]
+  delta-mux session record --node <id> --agent <name> --id <session-id> [--title <t>] [--dir <d>]
+  delta-mux session pick --node <id> --agent <name> [--cwd <dir>]
 
 Utility commands:
   delta-mux config show            Show active config, presets, and keybindings
@@ -686,6 +695,7 @@ func cmdConfig(args []string) error {
 		}
 		fmt.Printf("config.toml    : %s\n", config.ConfigPath())
 		fmt.Printf("default_preset : %s\n", cfg.DefaultPreset)
+		fmt.Printf("resume_policy  : %s\n", cfg.EffectiveResumePolicy())
 		fmt.Printf("theme          : %s\n", theme)
 		fmt.Printf("zellij_session : %s\n\n", cfg.ZellijSession)
 		fmt.Println("Presets (startup shell commands):")
@@ -699,9 +709,12 @@ func cmdConfig(args []string) error {
 			if strings.TrimSpace(cmdStr) == "" {
 				cmdStr = "(interactive login $SHELL)"
 			}
-			fmt.Printf("  %s %-10s command     : %s\n", marker, name, cmdStr)
+			fmt.Printf("  %s %-10s command       : %s\n", marker, name, cmdStr)
 			if strings.TrimSpace(p.ForkCommand) != "" {
-				fmt.Printf("               fork_command: %s\n", p.ForkCommand)
+				fmt.Printf("               fork_command  : %s\n", p.ForkCommand)
+			}
+			if strings.TrimSpace(p.ResumeCommand) != "" {
+				fmt.Printf("               resume_command: %s\n", p.ResumeCommand)
 			}
 		}
 		kb := cfg.Keybindings.WithDefaults()
@@ -711,6 +724,7 @@ func cmdConfig(args []string) error {
 			keys []string
 		}{
 			{"focus", kb.Focus},
+			{"resume", kb.Resume},
 			{"unmount", kb.Unmount},
 			{"new", kb.New},
 			{"fork", kb.Fork},
@@ -911,4 +925,315 @@ func printNodeAction(verb string, resp daemon.ActionNodeResponse) {
 	if resp.Notice != "" {
 		fmt.Printf("  note    : %s\n", resp.Notice)
 	}
+}
+
+func cmdSession(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: delta-mux session <list | record | pick> [flags]")
+	}
+	switch args[0] {
+	case "list", "ls":
+		return cmdSessionList(args[1:])
+	case "record":
+		return cmdSessionRecord(args[1:])
+	case "pick":
+		return cmdSessionPick(args[1:])
+	default:
+		return fmt.Errorf("unknown session subcommand %q (expected list, record, or pick)", args[0])
+	}
+}
+
+func cmdSessionList(args []string) error {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return fmt.Errorf("usage: delta-mux session list <target> [--agent <name>] [--json]")
+	}
+	target := args[0]
+	fs := flag.NewFlagSet("session list", flag.ContinueOnError)
+	agent := fs.String("agent", "", "filter by agent (agy, claude, codex, ...)")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	client, _, err := ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+	path := "/api/worktrees/" + url.PathEscape(target) + "/sessions"
+	if a := strings.TrimSpace(*agent); a != "" {
+		path += "?agent=" + url.QueryEscape(a)
+	}
+	var resp daemon.SessionsResponse
+	if err := client.GetJSON(ctx, path, &resp); err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(resp)
+	}
+	if !resp.Mounted {
+		fmt.Printf("%s is not currently mounted.\n", resp.NodeName)
+		return nil
+	}
+	if len(resp.Sessions) == 0 {
+		fmt.Printf("No resumable sessions found for %s (%s).\n", resp.NodeName, resp.NodeID)
+		return nil
+	}
+	for _, s := range resp.Sessions {
+		ts := s.UpdatedAt
+		if ts.IsZero() {
+			ts = s.CreatedAt
+		}
+		tsStr := ""
+		if !ts.IsZero() {
+			tsStr = ts.Local().Format("2006-01-02 15:04")
+		}
+		title := s.Title
+		if title == "" {
+			title = "(untitled)"
+		}
+		fmt.Printf("%-8s %-38s %-16s %s\n", s.Agent, s.ID, tsStr, title)
+	}
+	return nil
+}
+
+func cmdSessionRecord(args []string) error {
+	fs := flag.NewFlagSet("session record", flag.ContinueOnError)
+	node := fs.String("node", strings.TrimSpace(os.Getenv("DELTA_MUX_NODE_ID")), "worktree node id or name")
+	agent := fs.String("agent", "", "agent name (agy, claude, codex, ...)")
+	id := fs.String("id", "", "session ID")
+	title := fs.String("title", "", "optional display title")
+	dir := fs.String("dir", "", "mounted directory path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*node) == "" || strings.TrimSpace(*agent) == "" || strings.TrimSpace(*id) == "" {
+		return fmt.Errorf("usage: delta-mux session record --node <id> --agent <name> --id <session-id> [--title <t>] [--dir <d>]")
+	}
+	mountDir := strings.TrimSpace(*dir)
+	if mountDir == "" {
+		mountDir, _ = os.Getwd()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, _, err := ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+	return client.PostJSON(ctx, "/api/worktrees/"+url.PathEscape(strings.TrimSpace(*node))+"/sessions", daemon.RecordSessionRequest{
+		ID:       strings.TrimSpace(*id),
+		Agent:    strings.TrimSpace(*agent),
+		Title:    strings.TrimSpace(*title),
+		MountDir: mountDir,
+		Source:   "recorded",
+	}, nil)
+}
+
+// cmdSessionPick is invoked by tab-local agent shims (agy/claude/codex) when run bare in a TTY.
+// It prints one machine-readable line to stdout:
+//   - "resume <session-id>"
+//   - "new" or "new <pre-generated-uuid>" (for claude)
+//   - "cancel"
+// On any daemon/IPC failure it fails open by printing "new".
+func cmdSessionPick(args []string) error {
+	fs := flag.NewFlagSet("session pick", flag.ContinueOnError)
+	node := fs.String("node", strings.TrimSpace(os.Getenv("DELTA_MUX_NODE_ID")), "worktree node id")
+	agent := fs.String("agent", "", "agent name (agy, claude, codex)")
+	cwd := fs.String("cwd", "", "current working directory")
+	if err := fs.Parse(args); err != nil {
+		fmt.Println("new")
+		return nil
+	}
+	nodeID := strings.TrimSpace(*node)
+	agentName := strings.ToLower(strings.TrimSpace(*agent))
+	curDir := strings.TrimSpace(*cwd)
+	if curDir == "" {
+		curDir, _ = os.Getwd()
+	}
+	if nodeID == "" || agentName == "" {
+		fmt.Println("new")
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	client, cfg, err := ensureClient(ctx)
+	if err != nil {
+		fmt.Println("new")
+		return nil
+	}
+
+	q := url.Values{}
+	q.Set("agent", agentName)
+	if curDir != "" {
+		q.Set("cwd", curDir)
+	}
+	var resp daemon.SessionsResponse
+	if err := client.GetJSON(ctx, "/api/worktrees/"+url.PathEscape(nodeID)+"/sessions?"+q.Encode(), &resp); err != nil {
+		fmt.Println("new")
+		return nil
+	}
+
+	startNew := func() {
+		if agentName == "claude" {
+			uid := store.NewUUIDv4()
+			rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = client.PostJSON(rCtx, "/api/worktrees/"+url.PathEscape(nodeID)+"/sessions", daemon.RecordSessionRequest{
+				ID:       uid,
+				Agent:    "claude",
+				MountDir: curDir,
+				Source:   "recorded",
+			}, nil)
+			rCancel()
+			fmt.Printf("new %s\n", uid)
+			return
+		}
+		fmt.Println("new")
+	}
+
+	touchSession := func(s store.AgentSession) {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = client.PostJSON(rCtx, "/api/worktrees/"+url.PathEscape(nodeID)+"/sessions", daemon.RecordSessionRequest{
+			ID:       s.ID,
+			Agent:    s.Agent,
+			Title:    s.Title,
+			MountDir: s.MountDir,
+			Source:   s.Source,
+		}, nil)
+		rCancel()
+	}
+
+	policy := strings.ToLower(strings.TrimSpace(resp.ResumePolicy))
+	if policy == "" {
+		policy = cfg.EffectiveResumePolicy()
+	}
+	if policy == "new" || !resp.Mounted || len(resp.Sessions) == 0 {
+		startNew()
+		return nil
+	}
+	if policy == "last" {
+		chosen := resp.Sessions[0]
+		touchSession(chosen)
+		short := chosen.ID
+		if len(short) > 8 {
+			short = short[:8]
+		}
+		if chosen.Title != "" {
+			fmt.Fprintf(os.Stderr, "[delta-mux] Resuming %s session %q (%s)\n", agentName, chosen.Title, short)
+		} else {
+			fmt.Fprintf(os.Stderr, "[delta-mux] Resuming %s session %s\n", agentName, short)
+		}
+		fmt.Printf("resume %s\n", chosen.ID)
+		return nil
+	}
+
+	res, err := tui.RunSessionPicker(tui.SessionPickerOptions{
+		NodeName: resp.NodeName,
+		Agent:    agentName,
+		Theme:    cfg.Theme,
+		Sessions: resp.Sessions,
+	})
+	if err != nil {
+		startNew()
+		return nil
+	}
+	switch res.Action {
+	case "cancel":
+		fmt.Println("cancel")
+	case "resume":
+		if strings.TrimSpace(res.SessionID) != "" {
+			for _, s := range resp.Sessions {
+				if s.ID == res.SessionID {
+					touchSession(s)
+					break
+				}
+			}
+			fmt.Printf("resume %s\n", res.SessionID)
+			return nil
+		}
+		startNew()
+	default:
+		startNew()
+	}
+	return nil
+}
+
+func cmdResume(args []string) error {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return fmt.Errorf("usage: delta-mux resume <target> [--session <id>] [--agent <name>] [--last]")
+	}
+	target := args[0]
+	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
+	sessionID := fs.String("session", "", "explicit session ID to resume")
+	agent := fs.String("agent", "", "agent name (agy, claude, codex, ...)")
+	last := fs.Bool("last", false, "resume the most recent session without prompting")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client, cfg, err := ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+
+	req := daemon.FocusWorktreeRequest{
+		SessionID:         strings.TrimSpace(*sessionID),
+		Agent:             strings.TrimSpace(*agent),
+		ResumeLast:        *last,
+		OpenPaneIfTabOpen: true,
+	}
+
+	if req.SessionID == "" && !req.ResumeLast {
+		q := url.Values{}
+		if req.Agent != "" {
+			q.Set("agent", req.Agent)
+		}
+		path := "/api/worktrees/" + url.PathEscape(target) + "/sessions"
+		if encoded := q.Encode(); encoded != "" {
+			path += "?" + encoded
+		}
+		var sessResp daemon.SessionsResponse
+		if err := client.GetJSON(ctx, path, &sessResp); err != nil {
+			return err
+		}
+		if !sessResp.Mounted {
+			return fmt.Errorf("worktree %q is not currently mounted", sessResp.NodeName)
+		}
+		if len(sessResp.Sessions) == 0 {
+			return fmt.Errorf("no resumable sessions found for %q", sessResp.NodeName)
+		}
+		pickAgent := req.Agent
+		if pickAgent == "" {
+			pickAgent = sessResp.Sessions[0].Agent
+		}
+		res, err := tui.RunSessionPicker(tui.SessionPickerOptions{
+			NodeName: sessResp.NodeName,
+			Agent:    pickAgent,
+			Theme:    cfg.Theme,
+			Sessions: sessResp.Sessions,
+		})
+		if err != nil {
+			return err
+		}
+		switch res.Action {
+		case "cancel":
+			return nil
+		case "new":
+			req.NewSession = true
+		case "resume":
+			req.SessionID = res.SessionID
+			req.Agent = res.Agent
+			req.MountDir = res.MountDir
+		}
+	}
+
+	var resp daemon.ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees/"+url.PathEscape(target)+"/focus", req, &resp); err != nil {
+		return err
+	}
+	printNodeAction("Resumed", resp)
+	return nil
 }

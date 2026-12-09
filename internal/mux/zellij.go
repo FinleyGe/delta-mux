@@ -219,6 +219,9 @@ func (z *ZellijDriver) writeLauncherScript(fileBase string, spec TabSpec) (strin
 		fmt.Fprintf(&b, "export DELTA_MUX_SHIM_DIR=%s\n", shellQuote(shimDir))
 		b.WriteString("export PATH=\"$DELTA_MUX_SHIM_DIR:$PATH\"\n")
 	}
+	if dmBin := strings.TrimSpace(spec.DeltaMuxBin); dmBin != "" {
+		fmt.Fprintf(&b, "export DELTA_MUX_BIN=%s\n", shellQuote(dmBin))
+	}
 	if spec.WorkDir != "" {
 		fmt.Fprintf(&b, "cd %s || exit 1\n", shellQuote(spec.WorkDir))
 	}
@@ -233,12 +236,17 @@ func (z *ZellijDriver) writeLauncherScript(fileBase string, spec TabSpec) (strin
 		}
 	}
 
+	noResumePrefix := ""
+	if spec.SkipResumePrompt {
+		noResumePrefix = "DELTA_MUX_NO_RESUME=1 "
+	}
+
 	b.WriteString("USER_SHELL=\"${SHELL:-/bin/zsh}\"\n")
 	if strings.TrimSpace(spec.ShimDir) == "" {
 		if cmd != "" {
 			// Execute preset command through user's login shell so PATH / aliases / env work,
 			// then drop into an interactive shell if the agent exits.
-			fmt.Fprintf(&b, "\"$USER_SHELL\" -lc %s\n", shellQuote(cmd))
+			fmt.Fprintf(&b, "%s\"$USER_SHELL\" -lc %s\n", noResumePrefix, shellQuote(cmd))
 			b.WriteString("exec \"$USER_SHELL\" -l\n")
 		} else {
 			b.WriteString("exec \"$USER_SHELL\" -l\n")
@@ -248,13 +256,13 @@ func (z *ZellijDriver) writeLauncherScript(fileBase string, spec TabSpec) (strin
 		if cmd != "" {
 			b.WriteString("case \"$SHELL_NAME\" in\n")
 			b.WriteString("  fish)\n")
-			fmt.Fprintf(&b, "    \"$USER_SHELL\" -l -C 'set -gx PATH \"$DELTA_MUX_SHIM_DIR\" $PATH' -c %s\n", shellQuote(cmd))
+			fmt.Fprintf(&b, "    %s\"$USER_SHELL\" -l -C 'set -gx PATH \"$DELTA_MUX_SHIM_DIR\" $PATH' -c %s\n", noResumePrefix, shellQuote(cmd))
 			b.WriteString("    ;;\n")
 			b.WriteString("  zsh)\n")
-			fmt.Fprintf(&b, "    DELTA_MUX_ORIG_ZDOTDIR=\"${ZDOTDIR:-}\" ZDOTDIR=%s \"$USER_SHELL\" -lc %s\n", shellQuote(zshDir), shellQuote(cmd))
+			fmt.Fprintf(&b, "    %sDELTA_MUX_ORIG_ZDOTDIR=\"${ZDOTDIR:-}\" ZDOTDIR=%s \"$USER_SHELL\" -lc %s\n", noResumePrefix, shellQuote(zshDir), shellQuote(cmd))
 			b.WriteString("    ;;\n")
 			b.WriteString("  *)\n")
-			fmt.Fprintf(&b, "    \"$USER_SHELL\" -lc %s\n", shellQuote(cmd))
+			fmt.Fprintf(&b, "    %s\"$USER_SHELL\" -lc %s\n", noResumePrefix, shellQuote(cmd))
 			b.WriteString("    ;;\n")
 			b.WriteString("esac\n")
 		}
@@ -320,7 +328,7 @@ func formatMultiProjectBanner(projects []string, current string) string {
 	if len(parts) <= 1 {
 		return ""
 	}
-	return fmt.Sprintf("[delta-mux] Projects: %s  ·  cd <name>  ·  agy/claude auto --add-dir", strings.Join(parts, ", "))
+	return fmt.Sprintf("[delta-mux] Projects: %s  ·  cd <name>  ·  agy/claude/codex auto --add-dir", strings.Join(parts, ", "))
 }
 
 func sanitizeScriptToken(s string) string {
@@ -542,17 +550,19 @@ func (z *ZellijDriver) OpenPane(ctx context.Context, spec PaneSpec) error {
 	nodePart := sanitizeScriptToken(spec.NodeID)
 	panePart := sanitizeScriptToken(spec.PaneName)
 	launcher, err := z.writeLauncherScript(nodePart+"-pane-"+panePart, TabSpec{
-		NodeID:         spec.NodeID,
-		TabName:        spec.TabName,
-		TabID:          spec.TabID,
-		WorkDir:        spec.WorkDir,
-		Command:        spec.Command,
-		Env:            spec.Env,
-		CDPathDirs:     spec.CDPathDirs,
-		ShimDir:        spec.ShimDir,
-		ShellInitDir:   spec.ShellInitDir,
-		ProjectNames:   spec.ProjectNames,
-		CurrentProject: spec.CurrentProject,
+		NodeID:           spec.NodeID,
+		TabName:          spec.TabName,
+		TabID:            spec.TabID,
+		WorkDir:          spec.WorkDir,
+		Command:          spec.Command,
+		Env:              spec.Env,
+		CDPathDirs:       spec.CDPathDirs,
+		ShimDir:          spec.ShimDir,
+		ShellInitDir:     spec.ShellInitDir,
+		DeltaMuxBin:      spec.DeltaMuxBin,
+		SkipResumePrompt: spec.SkipResumePrompt,
+		ProjectNames:     spec.ProjectNames,
+		CurrentProject:   spec.CurrentProject,
 	})
 	if err != nil {
 		return err

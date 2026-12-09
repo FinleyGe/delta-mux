@@ -40,6 +40,10 @@ func sampleCompletionContext(t *testing.T) Context {
 				{RepoName: "my-api", RepoPath: "/tmp/repos/my-api", WorktreeRef: "wt-api#t=1.10"},
 				{RepoName: "my-web", RepoPath: "/tmp/repos/my-web", WorktreeRef: "wt-web#t=1.10"},
 			},
+			Sessions: []store.AgentSession{
+				{ID: "agy-sess-1", Agent: "agy", Title: "OAuth PKCE flow"},
+				{ID: "claude-sess-2", Agent: "claude", Title: "Write tests"},
+			},
 			UpdatedAt: t0.Add(1 * time.Minute),
 			CreatedAt: t0,
 		},
@@ -336,6 +340,32 @@ func TestCompleteFlagsInlineAndSubcommands(t *testing.T) {
 		t.Fatalf("adopt flags = %v", valuesOf(adoptRes))
 	}
 
+	// resume & session subcommands, flags, agents, and recorded session IDs.
+	resTargets := Complete([]string{"resume", ""}, ctx)
+	if !contains(valuesOf(resTargets), "wt_root01") || contains(valuesOf(resTargets), "wt_child_unmounted") {
+		t.Fatalf("resume targets = %v, want mounted worktrees only", valuesOf(resTargets))
+	}
+	resFlags := Complete([]string{"resume", "wt_root01", "-"}, ctx)
+	if !reflect.DeepEqual(valuesOf(resFlags), []string{"--session", "--agent", "--last"}) {
+		t.Fatalf("resume flags = %v, want [--session --agent --last]", valuesOf(resFlags))
+	}
+	resSessions := Complete([]string{"resume", "wt_root01", "--session", ""}, ctx)
+	if !reflect.DeepEqual(valuesOf(resSessions), []string{"agy-sess-1", "claude-sess-2"}) {
+		t.Fatalf("resume --session = %v, want [agy-sess-1 claude-sess-2]", valuesOf(resSessions))
+	}
+	resAgents := Complete([]string{"resume", "wt_root01", "--agent", ""}, ctx)
+	if contains(valuesOf(resAgents), "shell") || !contains(valuesOf(resAgents), "agy") || !contains(valuesOf(resAgents), "codex") {
+		t.Fatalf("resume --agent = %v, want non-shell agents", valuesOf(resAgents))
+	}
+	sessSub := Complete([]string{"session", ""}, ctx)
+	if !reflect.DeepEqual(valuesOf(sessSub), []string{"list", "record", "pick"}) {
+		t.Fatalf("session subcommands = %v, want [list record pick]", valuesOf(sessSub))
+	}
+	sessListFlags := Complete([]string{"sessions", "ls", "wt_root01", "-"}, ctx)
+	if !reflect.DeepEqual(valuesOf(sessListFlags), []string{"--agent", "--json"}) {
+		t.Fatalf("sessions ls flags = %v, want [--agent --json]", valuesOf(sessListFlags))
+	}
+
 	// config subcommands and config init --force.
 	cfgSub := Complete([]string{"config", ""}, ctx)
 	if !reflect.DeepEqual(valuesOf(cfgSub), []string{"show", "edit", "init", "path"}) {
@@ -533,7 +563,7 @@ printf '%s\n' "${COMPREPLY[@]}"
 		if !strings.Contains(got, "===PRESET_EQ_A===\nagy\n") {
 			t.Fatalf("bash --preset=a completion unexpected:\n%s", got)
 		}
-		if !strings.Contains(got, "===PRESET_EQ===\n=agy\n=claude\n=shell\n") {
+		if !strings.Contains(got, "===PRESET_EQ===\n=agy\n=claude\n=codex\n=shell\n") {
 			t.Fatalf("bash --preset= completion unexpected:\n%s", got)
 		}
 		if !strings.Contains(got, "===DETACH===\nmy-api\nmy-web\n") {

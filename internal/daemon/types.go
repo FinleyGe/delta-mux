@@ -8,7 +8,7 @@ import (
 
 // DaemonAPIVersion is bumped whenever daemon IPC routes or schemas change incompatibly.
 // Clients automatically replace stale daemons running an older API version.
-const DaemonAPIVersion = 11
+const DaemonAPIVersion = 12
 
 // HealthResponse is returned by GET /health.
 type HealthResponse struct {
@@ -36,13 +36,14 @@ type RepoGitSummary struct {
 
 // NodeView enriches a persisted store.WorktreeNode with live mount, mux, and git status.
 type NodeView struct {
-	Node       store.WorktreeNode `json:"node"`
-	Mounted    bool               `json:"mounted"`
-	MountPID   int                `json:"mount_pid,omitempty"`
-	MountError string             `json:"mount_error,omitempty"`
-	TabOpen    bool               `json:"tab_open"`
-	Git        GitSummary         `json:"git"`
-	RepoGit    []RepoGitSummary   `json:"repo_git,omitempty"`
+	Node         store.WorktreeNode `json:"node"`
+	Mounted      bool               `json:"mounted"`
+	MountPID     int                `json:"mount_pid,omitempty"`
+	MountError   string             `json:"mount_error,omitempty"`
+	TabOpen      bool               `json:"tab_open"`
+	SessionCount int                `json:"session_count,omitempty"`
+	Git          GitSummary         `json:"git"`
+	RepoGit      []RepoGitSummary   `json:"repo_git,omitempty"`
 }
 
 // RepoSuggestion represents a candidate local repository for creating a new worktree.
@@ -63,6 +64,7 @@ type StateSnapshot struct {
 	ZellijSession     string                         `json:"zellij_session"`
 	DefaultPreset     string                         `json:"default_preset"`
 	Theme             string                         `json:"theme,omitempty"`
+	ResumePolicy      string                         `json:"resume_policy,omitempty"`
 	Presets           map[string]config.PresetConfig `json:"presets"`
 	PresetOrder       []string                       `json:"preset_order"`
 	Keybindings       config.KeybindingsConfig       `json:"keybindings"`
@@ -163,7 +165,36 @@ type ConfigResponse struct {
 type UpdateConfigRequest struct {
 	DefaultPreset string                         `json:"default_preset,omitempty"`
 	Theme         string                         `json:"theme,omitempty"`
+	ResumePolicy  string                         `json:"resume_policy,omitempty"`
 	Presets       map[string]config.PresetConfig `json:"presets,omitempty"`
+}
+
+// FocusWorktreeRequest configures POST /api/worktrees/{id}/focus (body is optional).
+type FocusWorktreeRequest struct {
+	SessionID         string `json:"session_id,omitempty"`
+	Agent             string `json:"agent,omitempty"`
+	MountDir          string `json:"mount_dir,omitempty"`
+	NewSession        bool   `json:"new_session,omitempty"`
+	ResumeLast        bool   `json:"resume_last,omitempty"`
+	OpenPaneIfTabOpen bool   `json:"open_pane_if_tab_open,omitempty"`
+}
+
+// SessionsResponse is returned by GET /api/worktrees/{id}/sessions.
+type SessionsResponse struct {
+	NodeID       string               `json:"node_id"`
+	NodeName     string               `json:"node_name"`
+	Mounted      bool                 `json:"mounted"`
+	ResumePolicy string               `json:"resume_policy"`
+	Sessions     []store.AgentSession `json:"sessions"`
+}
+
+// RecordSessionRequest configures POST /api/worktrees/{id}/sessions.
+type RecordSessionRequest struct {
+	ID       string `json:"id"`
+	Agent    string `json:"agent"`
+	Title    string `json:"title,omitempty"`
+	MountDir string `json:"mount_dir,omitempty"`
+	Source   string `json:"source,omitempty"`
 }
 
 // AdoptRequest configures POST /api/adopt.

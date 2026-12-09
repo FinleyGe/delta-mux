@@ -22,6 +22,7 @@ const (
 	modalNew
 	modalFork
 	modalProjects
+	modalResume
 	modalTag
 	modalUnmountConfirm
 	modalArchiveConfirm
@@ -746,23 +747,124 @@ func copyToClipboard(text string) bool {
 	return cmd.Run() == nil
 }
 
+type resumeActionKind int
+
+const (
+	resumeActionNone resumeActionKind = iota
+	resumeActionClose
+	resumeActionResume
+	resumeActionNew
+)
+
+type resumeAction struct {
+	kind      resumeActionKind
+	sessionID string
+	agent     string
+	mountDir  string
+}
+
+type resumeModalState struct {
+	node              daemon.NodeView
+	sessions          []store.AgentSession
+	cursor            int
+	openPaneIfTabOpen bool
+	presetName        string
+}
+
+func initResumeModal(nv daemon.NodeView, sessions []store.AgentSession, presetName string, openPaneIfTabOpen bool) resumeModalState {
+	if strings.TrimSpace(presetName) == "" {
+		presetName = nv.Node.Preset
+	}
+	return resumeModalState{
+		node:              nv,
+		sessions:          sessions,
+		cursor:            0,
+		openPaneIfTabOpen: openPaneIfTabOpen,
+		presetName:        presetName,
+	}
+}
+
+func (s *resumeModalState) update(msg tea.KeyMsg) resumeAction {
+	total := len(s.sessions) + 1
+	switch msg.String() {
+	case "esc", "q":
+		return resumeAction{kind: resumeActionClose}
+	case "up", "k":
+		if s.cursor > 0 {
+			s.cursor--
+		} else {
+			s.cursor = total - 1
+		}
+		return resumeAction{}
+	case "down", "j":
+		s.cursor = (s.cursor + 1) % total
+		return resumeAction{}
+	case "n":
+		return resumeAction{kind: resumeActionNew}
+	case "enter":
+		if s.cursor >= 0 && s.cursor < len(s.sessions) {
+			sess := s.sessions[s.cursor]
+			return resumeAction{
+				kind:      resumeActionResume,
+				sessionID: sess.ID,
+				agent:     sess.Agent,
+				mountDir:  sess.MountDir,
+			}
+		}
+		return resumeAction{kind: resumeActionNew}
+	default:
+		key := msg.String()
+		if len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
+			idx := int(key[0] - '1')
+			if idx < len(s.sessions) {
+				sess := s.sessions[idx]
+				return resumeAction{
+					kind:      resumeActionResume,
+					sessionID: sess.ID,
+					agent:     sess.Agent,
+					mountDir:  sess.MountDir,
+				}
+			}
+		}
+	}
+	return resumeAction{}
+}
+
+func (s resumeModalState) view() string {
+	subtitle := fmt.Sprintf("Worktree: %s (%s)", s.node.Node.Name, s.node.Node.RepoSummary())
+	if s.node.TabOpen && s.openPaneIfTabOpen {
+		subtitle += "  ·  opens in a new pane"
+	}
+	return renderSessionListBox(
+		"Resume Agent Session",
+		subtitle,
+		s.sessions,
+		s.cursor,
+		s.presetName,
+		true,
+	)
+}
+
 type settingsModalState struct {
-	configPath   string
-	presets      []string
-	defaultIdx   int
-	editIdx      int
-	draftPresets map[string]config.PresetConfig
-	themes       []string
-	themeIdx     int
-	focus        int // 0=defaultPreset, 1=editPreset, 2=command, 3=forkCommand, 4=theme
-	cmdInput     textinput.Model
-	forkCmdInput textinput.Model
+	configPath      string
+	presets         []string
+	defaultIdx      int
+	editIdx         int
+	draftPresets    map[string]config.PresetConfig
+	resumePolicies  []string
+	resumePolicyIdx int
+	themes          []string
+	themeIdx        int
+	focus           int // 0=defaultPreset, 1=editPreset, 2=command, 3=forkCommand, 4=resumeCommand, 5=resumePolicy, 6=theme
+	cmdInput        textinput.Model
+	forkCmdInput    textinput.Model
+	resumeCmdInput  textinput.Model
 }
 
 func initSettingsModal(snap daemon.StateSnapshot) settingsModalState {
 	presets := append([]string(nil), snap.PresetOrder...)
 	if len(presets) == 0 {
-		presets = []string{"agy", "claude", "shell"}
+		presets = []string{"agy", "claude", "codex", "shell"}
 	}
 	drafts := make(map[string]config.PresetConfig, len(presets))
 	defaults := config.DefaultConfig().Presets
@@ -784,6 +886,17 @@ func initSettingsModal(snap daemon.StateSnapshot) settingsModalState {
 		}
 	}
 
+	resumePolicies := []string{"ask", "last", "new"}
+	resumePolicyIdx := 0
+	switch strings.ToLower(strings.TrimSpace(snap.ResumePolicy)) {
+	case "last":
+		resumePolicyIdx = 1
+	case "new":
+		resumePolicyIdx = 2
+	default:
+		resumePolicyIdx = 0
+	}
+
 	themes := []string{"auto", "light", "dark"}
 	themeIdx := 0
 	switch strings.ToLower(strings.TrimSpace(snap.Theme)) {
@@ -796,7 +909,7 @@ func initSettingsModal(snap daemon.StateSnapshot) settingsModalState {
 	}
 
 	ci := textinput.New()
-	ci.Placeholder = "Empty = login $SHELL (e.g. agy, claude, zsh -l)"
+	ci.Placeholder = "Empty = login $SHELL (e.g. agy, claude, codex)"
 	ci.CharLimit = 512
 	ci.Width = 56
 	styleTextInput(&ci)
@@ -807,22 +920,31 @@ func initSettingsModal(snap daemon.StateSnapshot) settingsModalState {
 	fci.Width = 56
 	styleTextInput(&fci)
 
+	rci := textinput.New()
+	rci.Placeholder = "Optional resume command using $WT_SESSION_ID"
+	rci.CharLimit = 512
+	rci.Width = 56
+	styleTextInput(&rci)
+
 	cfgPath := snap.ConfigPath
 	if cfgPath == "" {
 		cfgPath = config.ConfigPath()
 	}
 
 	st := settingsModalState{
-		configPath:   cfgPath,
-		presets:      presets,
-		defaultIdx:   defaultIdx,
-		editIdx:      defaultIdx,
-		draftPresets: drafts,
-		themes:       themes,
-		themeIdx:     themeIdx,
-		focus:        0,
-		cmdInput:     ci,
-		forkCmdInput: fci,
+		configPath:      cfgPath,
+		presets:         presets,
+		defaultIdx:      defaultIdx,
+		editIdx:         defaultIdx,
+		draftPresets:    drafts,
+		resumePolicies:  resumePolicies,
+		resumePolicyIdx: resumePolicyIdx,
+		themes:          themes,
+		themeIdx:        themeIdx,
+		focus:           0,
+		cmdInput:        ci,
+		forkCmdInput:    fci,
+		resumeCmdInput:  rci,
 	}
 	st.loadCurrentPreset()
 	return st
@@ -836,6 +958,7 @@ func (s *settingsModalState) commitCurrentPreset() {
 	p := s.draftPresets[name]
 	p.Command = strings.TrimSpace(s.cmdInput.Value())
 	p.ForkCommand = strings.TrimSpace(s.forkCmdInput.Value())
+	p.ResumeCommand = strings.TrimSpace(s.resumeCmdInput.Value())
 	s.draftPresets[name] = p
 }
 
@@ -848,16 +971,21 @@ func (s *settingsModalState) loadCurrentPreset() {
 	s.cmdInput.CursorEnd()
 	s.forkCmdInput.SetValue(p.ForkCommand)
 	s.forkCmdInput.CursorEnd()
+	s.resumeCmdInput.SetValue(p.ResumeCommand)
+	s.resumeCmdInput.CursorEnd()
 }
 
 func (s *settingsModalState) applyFocus() {
 	s.cmdInput.Blur()
 	s.forkCmdInput.Blur()
+	s.resumeCmdInput.Blur()
 	switch s.focus {
 	case 2:
 		s.cmdInput.Focus()
 	case 3:
 		s.forkCmdInput.Focus()
+	case 4:
+		s.resumeCmdInput.Focus()
 	}
 }
 
@@ -869,11 +997,11 @@ func (s *settingsModalState) update(msg tea.KeyMsg) (submit bool, cancel bool, c
 		s.commitCurrentPreset()
 		return true, false, nil
 	case "tab", "down":
-		s.focus = (s.focus + 1) % 5
+		s.focus = (s.focus + 1) % 7
 		s.applyFocus()
 		return false, false, nil
 	case "shift+tab", "up":
-		s.focus = (s.focus + 4) % 5
+		s.focus = (s.focus + 6) % 7
 		s.applyFocus()
 		return false, false, nil
 	case "left":
@@ -893,7 +1021,10 @@ func (s *settingsModalState) update(msg tea.KeyMsg) (submit bool, cancel bool, c
 				s.loadCurrentPreset()
 			}
 			return false, false, nil
-		case 4:
+		case 5:
+			s.resumePolicyIdx = (s.resumePolicyIdx - 1 + len(s.resumePolicies)) % len(s.resumePolicies)
+			return false, false, nil
+		case 6:
 			s.themeIdx = (s.themeIdx - 1 + len(s.themes)) % len(s.themes)
 			return false, false, nil
 		}
@@ -914,7 +1045,10 @@ func (s *settingsModalState) update(msg tea.KeyMsg) (submit bool, cancel bool, c
 				s.loadCurrentPreset()
 			}
 			return false, false, nil
-		case 4:
+		case 5:
+			s.resumePolicyIdx = (s.resumePolicyIdx + 1) % len(s.resumePolicies)
+			return false, false, nil
+		case 6:
 			s.themeIdx = (s.themeIdx + 1) % len(s.themes)
 			return false, false, nil
 		}
@@ -925,6 +1059,8 @@ func (s *settingsModalState) update(msg tea.KeyMsg) (submit bool, cancel bool, c
 		s.cmdInput, cmd = s.cmdInput.Update(msg)
 	case 3:
 		s.forkCmdInput, cmd = s.forkCmdInput.Update(msg)
+	case 4:
+		s.resumeCmdInput, cmd = s.resumeCmdInput.Update(msg)
 	}
 	return false, false, cmd
 }
@@ -942,13 +1078,14 @@ func (s *settingsModalState) request() daemon.UpdateConfigRequest {
 	return daemon.UpdateConfigRequest{
 		DefaultPreset: dp,
 		Theme:         s.themes[s.themeIdx],
+		ResumePolicy:  s.resumePolicies[s.resumePolicyIdx],
 		Presets:       presetsCopy,
 	}
 }
 
 func (s settingsModalState) view() string {
 	var b strings.Builder
-	b.WriteString(styleModalTitle.Render("Settings — Startup Shell & Theme"))
+	b.WriteString(styleModalTitle.Render("Settings — Startup Shell, Resume & Theme"))
 	b.WriteString("\n")
 	b.WriteString(styleMuted.Render("Config: " + s.configPath))
 	b.WriteString("\n\n")
@@ -970,15 +1107,21 @@ func (s settingsModalState) view() string {
 	b.WriteString("  " + renderPresetPills(s.presets, s.editIdx, s.focus == 1) + "\n\n")
 
 	b.WriteString(fieldLabel(fmt.Sprintf("Startup Command [%s]", editName), s.focus == 2) + "\n")
-	b.WriteString("  " + s.cmdInput.View() + "\n\n")
+	b.WriteString("  " + s.cmdInput.View() + "\n")
 
 	b.WriteString(fieldLabel(fmt.Sprintf("Fork Startup Command [%s]", editName), s.focus == 3) + "\n")
-	b.WriteString("  " + s.forkCmdInput.View() + "\n\n")
+	b.WriteString("  " + s.forkCmdInput.View() + "\n")
 
-	b.WriteString(fieldLabel("Theme", s.focus == 4) + styleMuted.Render("  (←/→ to switch)") + "\n")
-	b.WriteString("  " + renderPresetPills(s.themes, s.themeIdx, s.focus == 4) + "\n\n")
+	b.WriteString(fieldLabel(fmt.Sprintf("Resume Command [%s]", editName), s.focus == 4) + "\n")
+	b.WriteString("  " + s.resumeCmdInput.View() + "\n\n")
 
-	b.WriteString(styleSubtle.Render("Vars: $WT_DIR  $WT_DIRS  $WT_ADD_DIR_ARGS  $WT_HANDOFF_FILE  $WT_THREAD_ID") + "\n")
+	b.WriteString(fieldLabel("Resume Policy", s.focus == 5) + styleMuted.Render("  (←/→ ask / last / new)") + "\n")
+	b.WriteString("  " + renderPresetPills(s.resumePolicies, s.resumePolicyIdx, s.focus == 5) + "\n\n")
+
+	b.WriteString(fieldLabel("Theme", s.focus == 6) + styleMuted.Render("  (←/→ to switch)") + "\n")
+	b.WriteString("  " + renderPresetPills(s.themes, s.themeIdx, s.focus == 6) + "\n\n")
+
+	b.WriteString(styleSubtle.Render("Vars: $WT_DIR  $WT_DIRS  $WT_ADD_DIR_ARGS  $WT_HANDOFF_FILE  $WT_SESSION_ID") + "\n")
 	b.WriteString(styleMuted.Render("Tab/↑↓ move  ·  ←/→ switch  ·  Enter/Ctrl+S save  ·  Esc cancel"))
 	return styleModal.Render(b.String())
 }
@@ -1005,6 +1148,7 @@ func renderHelpModal(snap daemon.StateSnapshot, maxW, maxH int) string {
 
 	worktreeItems := []bindItem{
 		{config.FormatKeys(kb.Focus), "Focus / open worktree tab"},
+		{config.FormatKeys(kb.Resume), "Resume previous agent session"},
 		{config.FormatKeys(kb.Unmount), "Unmount & close tab (keep thread)"},
 		{config.FormatKeys(kb.New), "New root worktree"},
 		{config.FormatKeys(kb.Fork), "Fork isolated child + handoff"},

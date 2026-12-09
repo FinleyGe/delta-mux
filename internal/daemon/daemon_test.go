@@ -13,6 +13,7 @@ import (
 	"github.com/FinleyGe/delta-mux/internal/config"
 	"github.com/FinleyGe/delta-mux/internal/delta"
 	"github.com/FinleyGe/delta-mux/internal/mux"
+	"github.com/FinleyGe/delta-mux/internal/sessions"
 	"github.com/FinleyGe/delta-mux/internal/store"
 )
 
@@ -533,6 +534,18 @@ func TestInjectExtraDirArgs(t *testing.T) {
 	if got := InjectExtraDirArgs(`claude -p "hi"`, extra); got != wantClaudeFlag {
 		t.Fatalf("claude flag:\n got: %s\nwant: %s", got, wantClaudeFlag)
 	}
+	wantCodex := `codex --add-dir '/Users/finleyge/Library/Application Support/delta/worktrees/abc/delta-mux' --add-dir '/Volumes/Code/FastGPT'`
+	if got := InjectExtraDirArgs("codex", extra); got != wantCodex {
+		t.Fatalf("codex bare:\n got: %s\nwant: %s", got, wantCodex)
+	}
+	wantCodexPrompt := `codex --add-dir '/Users/finleyge/Library/Application Support/delta/worktrees/abc/delta-mux' --add-dir '/Volumes/Code/FastGPT' "Read $WT_HANDOFF_FILE"`
+	if got := InjectExtraDirArgs(`codex "Read $WT_HANDOFF_FILE"`, extra); got != wantCodexPrompt {
+		t.Fatalf("codex prompt:\n got: %s\nwant: %s", got, wantCodexPrompt)
+	}
+	wantCodexResume := `codex resume --add-dir '/Users/finleyge/Library/Application Support/delta/worktrees/abc/delta-mux' --add-dir '/Volumes/Code/FastGPT' '01a0-id'`
+	if got := InjectExtraDirArgs(`codex resume '01a0-id'`, extra); got != wantCodexResume {
+		t.Fatalf("codex resume:\n got: %s\nwant: %s", got, wantCodexResume)
+	}
 	wantEnvPrefix := `FOO=1 agy --add-dir '/Volumes/Code/FastGPT' --model pro`
 	if got := InjectExtraDirArgs(`FOO=1 agy --model pro`, []string{"/Volumes/Code/FastGPT"}); got != wantEnvPrefix {
 		t.Fatalf("env prefix:\n got: %s\nwant: %s", got, wantEnvPrefix)
@@ -955,6 +968,166 @@ esac
 	callsAfter := len(strings.Split(strings.TrimSpace(string(rawAfter)), "\n"))
 	if callsAfter != callsBefore {
 		t.Fatalf("expected cached lineage to skip thread tree on repeat sync: before=%d after=%d", callsBefore, callsAfter)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("daemon exited with error: %v", err)
+	}
+}
+
+func TestDaemonSessionsAndResumeFocus(t *testing.T) {
+	t.Setenv("DELTA_MUX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	dataDir := t.TempDir()
+	mountRoot := filepath.Join(t.TempDir(), "mounts")
+	repoDir := filepath.Join(t.TempDir(), "demo-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v: %s", err, string(out))
+	}
+	fakeDelta := writeFakeDaemonDelta(t, mountRoot)
+	dc, err := delta.NewClient(fakeDelta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fm := newFakeMux()
+	cfg := config.DefaultConfig()
+	srv := NewServer("test", st, cfg, dc, fm)
+	sessionTmp := t.TempDir()
+	srv.SessionPaths = sessions.Paths{
+		AgyHistoryPath:    filepath.Join(sessionTmp, "agy-history.jsonl"),
+		ClaudeProjectsDir: filepath.Join(sessionTmp, "claude"),
+		CodexSessionsDir:  filepath.Join(sessionTmp, "codex"),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+
+	client := NewIPCClient(store.SocketPath(dataDir))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, ok := client.Health(ctx); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("daemon failed to become healthy")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	var created ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees", CreateWorktreeRequest{
+		RepoPath: repoDir,
+		Name:     "resume-demo",
+		Preset:   "agy",
+		OpenTab:  true,
+	}, &created); err != nil {
+		t.Fatalf("create worktree: %v", err)
+	}
+	nodeID := created.Node.Node.ID
+	mountDir := created.Node.Node.MountDir
+
+	// Write a discovered agy session in the active mount dir.
+	agyLine := `{"display":"Investigate resume flow","timestamp":1796800000000,"workspace":"` + mountDir + `","conversationId":"agy-disc-1"}` + "\n"
+	if err := os.WriteFile(srv.SessionPaths.AgyHistoryPath, []byte(agyLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Record a claude session via POST /api/worktrees/{id}/sessions, plus a stale-mount session that must be filtered out.
+	if err := client.PostJSON(ctx, "/api/worktrees/"+nodeID+"/sessions", RecordSessionRequest{
+		ID:       "claude-rec-1",
+		Agent:    "claude",
+		Title:    "Write unit tests",
+		MountDir: mountDir,
+	}, nil); err != nil {
+		t.Fatalf("record active session: %v", err)
+	}
+	if err := client.PostJSON(ctx, "/api/worktrees/"+nodeID+"/sessions", RecordSessionRequest{
+		ID:       "stale-old-1",
+		Agent:    "agy",
+		Title:    "Stale mount",
+		MountDir: "/tmp/some-old-unmounted-dir",
+	}, nil); err != nil {
+		t.Fatalf("record stale session: %v", err)
+	}
+
+	// GET /api/worktrees/{id}/sessions returns only the 2 active sessions (discovered + recorded).
+	var sessResp SessionsResponse
+	if err := client.GetJSON(ctx, "/api/worktrees/"+nodeID+"/sessions", &sessResp); err != nil {
+		t.Fatalf("get sessions: %v", err)
+	}
+	if !sessResp.Mounted || len(sessResp.Sessions) != 2 {
+		t.Fatalf("expected 2 active sessions, got %+v", sessResp)
+	}
+
+	// Filter by ?agent=agy
+	var agyOnly SessionsResponse
+	if err := client.GetJSON(ctx, "/api/worktrees/"+nodeID+"/sessions?agent=agy", &agyOnly); err != nil {
+		t.Fatalf("get agy sessions: %v", err)
+	}
+	if len(agyOnly.Sessions) != 1 || agyOnly.Sessions[0].ID != "agy-disc-1" {
+		t.Fatalf("expected 1 agy session, got %+v", agyOnly.Sessions)
+	}
+
+	// StateSnapshot reports SessionCount = 2 and ResumePolicy = "ask".
+	var snap StateSnapshot
+	if err := client.GetJSON(ctx, "/api/state", &snap); err != nil {
+		t.Fatalf("get state: %v", err)
+	}
+	if snap.ResumePolicy != "ask" {
+		t.Fatalf("expected ResumePolicy=ask, got %q", snap.ResumePolicy)
+	}
+	if len(snap.Nodes) != 1 || snap.Nodes[0].SessionCount != 2 {
+		t.Fatalf("expected SessionCount=2 on node, got %+v", snap.Nodes)
+	}
+
+	// Focus with SessionID while tab is OPEN + OpenPaneIfTabOpen -> opens a new pane running resume command.
+	var resumePaneResp ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees/"+nodeID+"/focus", FocusWorktreeRequest{
+		SessionID:         "claude-rec-1",
+		Agent:             "claude",
+		OpenPaneIfTabOpen: true,
+	}, &resumePaneResp); err != nil {
+		t.Fatalf("focus resume pane: %v", err)
+	}
+	panes := fm.getOpenedPanes()
+	if len(panes) != 1 || panes[0].Command != "claude -r 'claude-rec-1'" || panes[0].Env["WT_SESSION_ID"] != "claude-rec-1" {
+		t.Fatalf("unexpected resume pane spec: %+v", panes)
+	}
+
+	// Close tab, then focus with SessionID -> EnsureTab runs resume command.
+	_ = fm.CloseTab(ctx, mux.TabHandle{Name: created.Node.Node.TabName})
+	var resumeTabResp ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees/"+nodeID+"/focus", FocusWorktreeRequest{
+		SessionID: "agy-disc-1",
+		Agent:     "agy",
+	}, &resumeTabResp); err != nil {
+		t.Fatalf("focus resume tab: %v", err)
+	}
+	spec := fm.lastTabSpec()
+	if spec.Command != "agy -r 'agy-disc-1'" || spec.Env["WT_SESSION_ID"] != "agy-disc-1" {
+		t.Fatalf("unexpected resume tab spec: %+v", spec)
+	}
+
+	// Close tab, then focus with NewSession=true -> EnsureTab sets SkipResumePrompt=true.
+	_ = fm.CloseTab(ctx, mux.TabHandle{Name: created.Node.Node.TabName})
+	var newTabResp ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees/"+nodeID+"/focus", FocusWorktreeRequest{
+		NewSession: true,
+	}, &newTabResp); err != nil {
+		t.Fatalf("focus new session tab: %v", err)
+	}
+	spec = fm.lastTabSpec()
+	if !spec.SkipResumePrompt {
+		t.Fatalf("expected SkipResumePrompt=true on NewSession focus, got %+v", spec)
 	}
 
 	cancel()

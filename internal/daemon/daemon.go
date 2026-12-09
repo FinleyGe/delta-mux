@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -21,16 +22,18 @@ import (
 	"github.com/FinleyGe/delta-mux/internal/delta"
 	"github.com/FinleyGe/delta-mux/internal/handoff"
 	"github.com/FinleyGe/delta-mux/internal/mux"
+	"github.com/FinleyGe/delta-mux/internal/sessions"
 	"github.com/FinleyGe/delta-mux/internal/store"
 )
 
 // Server supervises Delta worktree mounts and serves the local Unix socket IPC API.
 type Server struct {
-	Version string
-	Store   *store.Store
-	Config  config.Config
-	Delta   *delta.Client
-	Mux     mux.MuxDriver
+	Version      string
+	Store        *store.Store
+	Config       config.Config
+	Delta        *delta.Client
+	Mux          mux.MuxDriver
+	SessionPaths sessions.Paths
 
 	mu                  sync.RWMutex
 	mounts              map[string]*delta.MountProcess
@@ -354,10 +357,12 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	views := make([]NodeView, len(nodes))
+	var mountedDirs []string
 	var wg sync.WaitGroup
 	for i, n := range nodes {
 		views[i] = s.buildNodeView(n, openTabs[n.TabName])
 		if views[i].Mounted && !n.Archived {
+			mountedDirs = append(mountedDirs, views[i].Node.AllMountDirs()...)
 			wts := views[i].Node.EffectiveWorktrees()
 			hasMountedDir := false
 			for _, wt := range wts {
@@ -377,7 +382,30 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var discoveredByDir map[string][]store.AgentSession
+	if len(mountedDirs) > 0 {
+		wg.Add(1)
+		go func(dirs []string) {
+			defer wg.Done()
+			discoveredByDir = sessions.DiscoverForMountDirs(s.SessionPaths, dirs)
+		}(mountedDirs)
+	}
 	wg.Wait()
+
+	if len(discoveredByDir) > 0 || len(mountedDirs) > 0 {
+		for i := range views {
+			if !views[i].Mounted || views[i].Node.Archived {
+				continue
+			}
+			dirs := views[i].Node.AllMountDirs()
+			var disc []store.AgentSession
+			for _, d := range dirs {
+				disc = append(disc, discoveredByDir[d]...)
+			}
+			merged := sessions.MergeSessions(views[i].Node.Sessions, disc, dirs, "", "")
+			views[i].SessionCount = len(merged)
+		}
+	}
 
 	s.mu.RLock()
 	cfg := s.Config
@@ -396,6 +424,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		ZellijSession:     cfg.ZellijSession,
 		DefaultPreset:     cfg.DefaultPreset,
 		Theme:             cfg.Theme,
+		ResumePolicy:      cfg.EffectiveResumePolicy(),
 		Presets:           cfg.Presets,
 		PresetOrder:       cfg.PresetNames(),
 		Keybindings:       cfg.Keybindings.WithDefaults(),
@@ -446,6 +475,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			p.Description = strings.TrimSpace(p.Description)
 			p.Command = strings.TrimSpace(p.Command)
 			p.ForkCommand = strings.TrimSpace(p.ForkCommand)
+			p.ResumeCommand = strings.TrimSpace(p.ResumeCommand)
 			cfg.Presets[name] = p
 		}
 		if dp := strings.TrimSpace(req.DefaultPreset); dp != "" {
@@ -462,6 +492,15 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid theme %q (must be auto, light, or dark)", req.Theme))
 			return
+		}
+		if rp := strings.ToLower(strings.TrimSpace(req.ResumePolicy)); rp != "" {
+			switch rp {
+			case "ask", "last", "new":
+				cfg.ResumePolicy = rp
+			default:
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid resume_policy %q (must be ask, last, or new)", req.ResumePolicy))
+				return
+			}
 		}
 
 		if err := config.Save(cfg); err != nil {
@@ -558,12 +597,44 @@ func (s *Server) handleWorktreeAction(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		resp, err := s.focusWorktree(r.Context(), id)
+		var req FocusWorktreeRequest
+		if r.Body != nil {
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+				return
+			}
+		}
+		resp, err := s.focusWorktree(r.Context(), id, req)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, resp)
+
+	case "sessions":
+		switch r.Method {
+		case http.MethodGet:
+			resp, err := s.listNodeSessions(id, r.URL.Query().Get("agent"), r.URL.Query().Get("cwd"))
+			if err != nil {
+				writeErr(w, http.StatusNotFound, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, resp)
+		case http.MethodPost:
+			var req RecordSessionRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+				return
+			}
+			sess, err := s.recordNodeSession(id, req)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session": sess})
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "GET or POST required")
+		}
 
 	case "diff":
 		if r.Method != http.MethodGet {
@@ -1271,6 +1342,7 @@ func (s *Server) openProjectPane(ctx context.Context, ref string, req OpenProjec
 		CDPathDirs:     mux.CDPathParents(allDirs),
 		ShimDir:        store.ShimDir(dataDir),
 		ShellInitDir:   store.ShellInitDir(dataDir),
+		DeltaMuxBin:    daemonSelfBin(),
 		ProjectNames:   repoNames,
 		CurrentProject: target.RepoName,
 	})
@@ -1292,7 +1364,81 @@ func (s *Server) openProjectPane(ctx context.Context, ref string, req OpenProjec
 	}, nil
 }
 
-func (s *Server) focusWorktree(ctx context.Context, ref string) (ActionNodeResponse, error) {
+func (s *Server) listNodeSessions(ref, agentFilter, cwdFilter string) (SessionsResponse, error) {
+	node, ok := s.Store.Get(ref)
+	if !ok {
+		return SessionsResponse{}, fmt.Errorf("worktree %q not found", ref)
+	}
+	s.mu.RLock()
+	mp := s.mounts[node.ID]
+	cfg := s.Config
+	s.mu.RUnlock()
+
+	mounted := mp != nil
+	if mp != nil {
+		applyMountedInfo(&node, mp.ReadyInfo(), cfg)
+	}
+	resp := SessionsResponse{
+		NodeID:       node.ID,
+		NodeName:     node.Name,
+		Mounted:      mounted,
+		ResumePolicy: cfg.EffectiveResumePolicy(),
+	}
+	if !mounted {
+		return resp, nil
+	}
+	activeDirs := node.AllMountDirs()
+	discoveredMap := sessions.DiscoverForMountDirs(s.SessionPaths, activeDirs)
+	var discovered []store.AgentSession
+	for _, d := range activeDirs {
+		discovered = append(discovered, discoveredMap[d]...)
+	}
+	resp.Sessions = sessions.MergeSessions(node.Sessions, discovered, activeDirs, agentFilter, cwdFilter)
+	return resp, nil
+}
+
+func (s *Server) recordNodeSession(ref string, req RecordSessionRequest) (store.AgentSession, error) {
+	node, ok := s.Store.Get(ref)
+	if !ok {
+		return store.AgentSession{}, fmt.Errorf("worktree %q not found", ref)
+	}
+	s.mu.RLock()
+	mp := s.mounts[node.ID]
+	cfg := s.Config
+	s.mu.RUnlock()
+	if mp != nil {
+		applyMountedInfo(&node, mp.ReadyInfo(), cfg)
+	}
+
+	mountDir := strings.TrimSpace(req.MountDir)
+	if mountDir != "" {
+		if matched, ok := sessions.MatchMountDirOrSubdir(mountDir, node.AllMountDirs()); ok {
+			mountDir = matched
+		} else {
+			mountDir = filepath.Clean(mountDir)
+		}
+	} else {
+		mountDir = node.MountDir
+	}
+
+	sess := store.AgentSession{
+		ID:        strings.TrimSpace(req.ID),
+		Agent:     strings.ToLower(strings.TrimSpace(req.Agent)),
+		Title:     sessions.CleanTitle(req.Title),
+		MountDir:  mountDir,
+		UpdatedAt: time.Now().UTC(),
+		Source:    strings.TrimSpace(req.Source),
+	}
+	if sess.Source == "" {
+		sess.Source = "recorded"
+	}
+	if _, err := s.Store.RecordSession(node.ID, sess); err != nil {
+		return store.AgentSession{}, err
+	}
+	return sess, nil
+}
+
+func (s *Server) focusWorktree(ctx context.Context, ref string, req FocusWorktreeRequest) (ActionNodeResponse, error) {
 	node, ok := s.Store.Get(ref)
 	if !ok {
 		return ActionNodeResponse{}, fmt.Errorf("worktree %q not found", ref)
@@ -1312,12 +1458,212 @@ func (s *Server) focusWorktree(ctx context.Context, ref string) (ActionNodeRespo
 		node.AutoMount = true
 		node, _ = s.Store.Upsert(node)
 	}
+
+	// Optional ResumeLast: pick the most recent resumable session on this mount.
+	if req.ResumeLast && strings.TrimSpace(req.SessionID) == "" {
+		if sessResp, sErr := s.listNodeSessions(node.ID, strings.TrimSpace(req.Agent), ""); sErr == nil && len(sessResp.Sessions) > 0 {
+			chosen := sessResp.Sessions[0]
+			if strings.TrimSpace(req.Agent) == "" && node.Preset != "" && node.Preset != "shell" {
+				for _, cand := range sessResp.Sessions {
+					if strings.EqualFold(cand.Agent, node.Preset) {
+						chosen = cand
+						break
+					}
+				}
+			}
+			req.SessionID = chosen.ID
+			req.Agent = chosen.Agent
+			req.MountDir = chosen.MountDir
+		}
+	}
+
+	// Explicit session resume path.
+	if sid := strings.TrimSpace(req.SessionID); sid != "" {
+		agent := strings.ToLower(strings.TrimSpace(req.Agent))
+		if agent == "" {
+			agent = strings.ToLower(strings.TrimSpace(node.Preset))
+		}
+		resumeCmd, err := cfg.ResolveResumeCommand(agent, node.Preset, sid)
+		if err != nil {
+			return ActionNodeResponse{}, err
+		}
+		workDir := node.MountDir
+		if md := strings.TrimSpace(req.MountDir); md != "" {
+			if matched, ok := sessions.MatchMountDirOrSubdir(md, node.AllMountDirs()); ok {
+				workDir = matched
+			}
+		}
+		// Refresh session recency in store.
+		if updatedNode, rErr := s.Store.RecordSession(node.ID, store.AgentSession{
+			ID:        sid,
+			Agent:     agent,
+			MountDir:  workDir,
+			UpdatedAt: time.Now().UTC(),
+		}); rErr == nil {
+			node = updatedNode
+		}
+
+		extraDirs := otherMountDirs(node.AllMountDirs(), workDir)
+		resumeCmd = InjectExtraDirArgs(resumeCmd, extraDirs)
+
+		tabOpen := s.isTabOpen(ctx, node.TabName)
+		if tabOpen && req.OpenPaneIfTabOpen && s.Mux != nil {
+			dirsFile := s.syncNodeDirsFile(node)
+			env, _ := s.buildNodeEnv(node, cfg, dirsFile)
+			env["WT_SESSION_ID"] = sid
+			dataDir := s.Store.DataDir()
+			paneName := agent
+			if short := sid; len(short) > 8 {
+				short = short[:8]
+			}
+			if paneName != "" {
+				paneName = paneName + ":" + shortSessionToken(sid)
+			} else {
+				paneName = "resume"
+			}
+			if err := s.Mux.OpenPane(ctx, mux.PaneSpec{
+				NodeID:         node.ID,
+				TabName:        node.TabName,
+				TabID:          node.TabID,
+				PaneName:       paneName,
+				WorkDir:        workDir,
+				Command:        resumeCmd,
+				Env:            env,
+				CDPathDirs:     mux.CDPathParents(node.AllMountDirs()),
+				ShimDir:        store.ShimDir(dataDir),
+				ShellInitDir:   store.ShellInitDir(dataDir),
+				DeltaMuxBin:    daemonSelfBin(),
+				ProjectNames:   node.RepoNames(),
+				CurrentProject: filepath.Base(workDir),
+			}); err != nil {
+				if errors.Is(err, mux.ErrNoActiveSession) {
+					return ActionNodeResponse{
+						Node:      s.buildNodeView(node, false),
+						TabOpened: false,
+						Notice:    "No active Zellij session — run `delta-mux` to attach and open tabs.",
+					}, nil
+				}
+				return ActionNodeResponse{}, fmt.Errorf("open resume pane: %w", err)
+			}
+			return ActionNodeResponse{
+				Node:      s.buildNodeView(node, true),
+				TabOpened: true,
+				Notice:    fmt.Sprintf("Resumed %s session %s in new pane", agent, shortSessionToken(sid)),
+			}, nil
+		}
+
+		opened, updated, note := s.openNodeTabWithOptions(ctx, node, tabOpenOptions{
+			OverrideCommand: resumeCmd,
+			OverrideWorkDir: workDir,
+			ExtraEnv:        map[string]string{"WT_SESSION_ID": sid},
+		})
+		if opened && note == "" {
+			note = fmt.Sprintf("Resumed %s session %s", agent, shortSessionToken(sid))
+		}
+		return ActionNodeResponse{
+			Node:      s.buildNodeView(updated, opened),
+			TabOpened: opened,
+			Notice:    note,
+		}, nil
+	}
+
+	// Explicit new session path (skip in-tab resume prompt on this initial launch).
+	if req.NewSession {
+		tabOpen := s.isTabOpen(ctx, node.TabName)
+		if tabOpen && req.OpenPaneIfTabOpen && s.Mux != nil {
+			_, preset := cfg.ResolvePreset(node.RepoPath, node.Preset)
+			cmdStr := InjectExtraDirArgs(preset.Command, node.ExtraMountDirs())
+			dirsFile := s.syncNodeDirsFile(node)
+			env, _ := s.buildNodeEnv(node, cfg, dirsFile)
+			dataDir := s.Store.DataDir()
+			paneName := node.Preset
+			if paneName == "" {
+				paneName = cfg.DefaultPreset
+			}
+			if paneName == "" {
+				paneName = "session"
+			}
+			if err := s.Mux.OpenPane(ctx, mux.PaneSpec{
+				NodeID:           node.ID,
+				TabName:          node.TabName,
+				TabID:            node.TabID,
+				PaneName:         paneName + ":new",
+				WorkDir:          node.MountDir,
+				Command:          cmdStr,
+				Env:              env,
+				CDPathDirs:       mux.CDPathParents(node.AllMountDirs()),
+				ShimDir:          store.ShimDir(dataDir),
+				ShellInitDir:     store.ShellInitDir(dataDir),
+				DeltaMuxBin:      daemonSelfBin(),
+				SkipResumePrompt: true,
+				ProjectNames:     node.RepoNames(),
+				CurrentProject:   node.RepoName,
+			}); err != nil {
+				if errors.Is(err, mux.ErrNoActiveSession) {
+					return ActionNodeResponse{
+						Node:      s.buildNodeView(node, false),
+						TabOpened: false,
+						Notice:    "No active Zellij session — run `delta-mux` to attach and open tabs.",
+					}, nil
+				}
+				return ActionNodeResponse{}, fmt.Errorf("open new session pane: %w", err)
+			}
+			return ActionNodeResponse{
+				Node:      s.buildNodeView(node, true),
+				TabOpened: true,
+				Notice:    fmt.Sprintf("Started new %s session in new pane", paneName),
+			}, nil
+		}
+
+		opened, updated, note := s.openNodeTabWithOptions(ctx, node, tabOpenOptions{
+			IsFork:           node.ParentID != "" && node.HandoffFile != "",
+			SkipResumePrompt: true,
+		})
+		return ActionNodeResponse{
+			Node:      s.buildNodeView(updated, opened),
+			TabOpened: opened,
+			Notice:    note,
+		}, nil
+	}
+
 	opened, updated, note := s.openNodeTab(ctx, node, node.ParentID != "" && node.HandoffFile != "")
 	return ActionNodeResponse{
 		Node:      s.buildNodeView(updated, opened),
 		TabOpened: opened,
 		Notice:    note,
 	}, nil
+}
+
+func shortSessionToken(id string) string {
+	id = strings.TrimSpace(id)
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+func otherMountDirs(allDirs []string, currentDir string) []string {
+	curClean := filepath.Clean(strings.TrimSpace(currentDir))
+	curCanon := sessions.CanonicalDir(currentDir)
+	out := make([]string, 0, len(allDirs))
+	for _, d := range allDirs {
+		dc := filepath.Clean(strings.TrimSpace(d))
+		if dc == "" || dc == curClean {
+			continue
+		}
+		if curCanon != "" && sessions.CanonicalDir(dc) == curCanon {
+			continue
+		}
+		out = append(out, dc)
+	}
+	return out
+}
+
+func daemonSelfBin() string {
+	if p, err := os.Executable(); err == nil && strings.TrimSpace(p) != "" {
+		return p
+	}
+	return "delta-mux"
 }
 
 func (s *Server) diffWorktree(ctx context.Context, ref string) (DiffResponse, error) {
@@ -1602,7 +1948,7 @@ func (s *Server) adoptThread(ctx context.Context, req AdoptRequest) (ActionNodeR
 		return ActionNodeResponse{}, fmt.Errorf("thread_id is required")
 	}
 	if existing, ok := s.Store.Get(threadID); ok {
-		return s.focusWorktree(ctx, existing.ID)
+		return s.focusWorktree(ctx, existing.ID, FocusWorktreeRequest{})
 	}
 
 	wl, err := s.Delta.WorktreeList(ctx, threadID)
@@ -1827,7 +2173,19 @@ func (s *Server) buildNodeEnv(node store.WorktreeNode, cfg config.Config, dirsFi
 	return env, strings.Join(setupParts, "\n")
 }
 
+type tabOpenOptions struct {
+	IsFork           bool
+	OverrideCommand  string
+	OverrideWorkDir  string
+	SkipResumePrompt bool
+	ExtraEnv         map[string]string
+}
+
 func (s *Server) openNodeTab(ctx context.Context, node store.WorktreeNode, isFork bool) (bool, store.WorktreeNode, string) {
+	return s.openNodeTabWithOptions(ctx, node, tabOpenOptions{IsFork: isFork})
+}
+
+func (s *Server) openNodeTabWithOptions(ctx context.Context, node store.WorktreeNode, opts tabOpenOptions) (bool, store.WorktreeNode, string) {
 	if s.Mux == nil {
 		return false, node, ""
 	}
@@ -1836,33 +2194,52 @@ func (s *Server) openNodeTab(ctx context.Context, node store.WorktreeNode, isFor
 	s.mu.RUnlock()
 
 	_, preset := cfg.ResolvePreset(node.RepoPath, node.Preset)
-	cmdStr := preset.Command
-	if isFork && strings.TrimSpace(preset.ForkCommand) != "" && node.HandoffFile != "" {
-		cmdStr = preset.ForkCommand
+	workDir := node.MountDir
+	if strings.TrimSpace(opts.OverrideWorkDir) != "" {
+		workDir = strings.TrimSpace(opts.OverrideWorkDir)
 	}
 
 	allDirs := node.AllMountDirs()
-	extraDirs := node.ExtraMountDirs()
+	extraDirs := otherMountDirs(allDirs, workDir)
 	repoNames := node.RepoNames()
-	cmdStr = InjectExtraDirArgs(cmdStr, extraDirs)
+
+	cmdStr := preset.Command
+	if opts.IsFork && strings.TrimSpace(preset.ForkCommand) != "" && node.HandoffFile != "" {
+		cmdStr = preset.ForkCommand
+	}
+	if strings.TrimSpace(opts.OverrideCommand) != "" {
+		cmdStr = opts.OverrideCommand
+	} else {
+		cmdStr = InjectExtraDirArgs(cmdStr, extraDirs)
+	}
 
 	dirsFile := s.syncNodeDirsFile(node)
 	env, setupCmd := s.buildNodeEnv(node, cfg, dirsFile)
+	for k, v := range opts.ExtraEnv {
+		env[k] = v
+	}
 	dataDir := s.Store.DataDir()
 
+	currentProj := node.RepoName
+	if workDir != "" && workDir != node.MountDir {
+		currentProj = filepath.Base(workDir)
+	}
+
 	handle, err := s.Mux.EnsureTab(ctx, mux.TabSpec{
-		NodeID:         node.ID,
-		TabName:        node.TabName,
-		TabID:          node.TabID,
-		WorkDir:        node.MountDir,
-		Command:        cmdStr,
-		SetupCommand:   setupCmd,
-		Env:            env,
-		CDPathDirs:     mux.CDPathParents(allDirs),
-		ShimDir:        store.ShimDir(dataDir),
-		ShellInitDir:   store.ShellInitDir(dataDir),
-		ProjectNames:   repoNames,
-		CurrentProject: node.RepoName,
+		NodeID:           node.ID,
+		TabName:          node.TabName,
+		TabID:            node.TabID,
+		WorkDir:          workDir,
+		Command:          cmdStr,
+		SetupCommand:     setupCmd,
+		Env:              env,
+		CDPathDirs:       mux.CDPathParents(allDirs),
+		ShimDir:          store.ShimDir(dataDir),
+		ShellInitDir:     store.ShellInitDir(dataDir),
+		DeltaMuxBin:      daemonSelfBin(),
+		SkipResumePrompt: opts.SkipResumePrompt,
+		ProjectNames:     repoNames,
+		CurrentProject:   currentProj,
 	})
 	if err != nil {
 		if errors.Is(err, mux.ErrNoActiveSession) {
@@ -2876,13 +3253,25 @@ func InjectExtraDirArgs(cmdStr string, extraDirs []string) string {
 		}
 		// tok is the binary token.
 		base := filepath.Base(tok)
-		if base != "agy" && base != "claude" {
+		if base != "agy" && base != "claude" && base != "codex" {
 			return cmdStr
 		}
 		prefix := trimmed[:idx]
 		rest := strings.TrimSpace(trimmed[idx:])
 		if rest == "" {
 			return prefix + " " + addArgs
+		}
+		// Codex subcommands `resume` / `fork` accept `--add-dir` after the subcommand name.
+		if base == "codex" {
+			for _, sub := range []string{"resume", "fork"} {
+				if rest == sub {
+					return prefix + " " + sub + " " + addArgs
+				}
+				if strings.HasPrefix(rest, sub+" ") || strings.HasPrefix(rest, sub+"\t") {
+					tail := strings.TrimSpace(rest[len(sub):])
+					return prefix + " " + sub + " " + addArgs + " " + tail
+				}
+			}
 		}
 		// Claude's `--add-dir <directories...>` is variadic; insert `--` before a positional prompt
 		// so Commander does not treat the prompt string as an additional directory.

@@ -105,6 +105,8 @@ const (
 	argAttachRepo
 	argDetachRepo
 	argPreset
+	argAgent
+	argSessionID
 	argTag
 )
 
@@ -203,11 +205,56 @@ var rootCommands = []cmdSpec{
 			{name: "no-tab", argKind: argBool, description: "Do not open a Zellij tab"},
 		},
 	},
+	{
+		name:               "resume",
+		description:        "Resume a previous agent session in a mounted worktree",
+		positionals:        []argKind{argUnmountTarget},
+		flagsAfterFirstPos: true,
+		flags: []flagSpec{
+			{name: "session", argKind: argSessionID, description: "Explicit session ID to resume"},
+			{name: "agent", argKind: argAgent, description: "Agent name (agy, claude, codex, ...)"},
+			{name: "last", argKind: argBool, description: "Resume the most recent session without prompting"},
+		},
+	},
+	{name: "session", description: "List, record, or pick resumable agent sessions"},
 	{name: "config", description: "Inspect, edit, or initialize configuration"},
 	{name: "completion", description: "Generate shell completion script"},
 	{name: "doctor", description: "Check delta, zellij, config, and daemon health"},
 	{name: "version", description: "Show version"},
 	{name: "help", description: "Show CLI usage help"},
+}
+
+var sessionSubcommands = []cmdSpec{
+	{
+		name:               "list",
+		description:        "List resumable sessions for a mounted worktree",
+		positionals:        []argKind{argUnmountTarget},
+		flagsAfterFirstPos: true,
+		flags: []flagSpec{
+			{name: "agent", argKind: argAgent, description: "Filter by agent (agy, claude, codex, ...)"},
+			{name: "json", argKind: argBool, description: "Print JSON output"},
+		},
+	},
+	{
+		name:        "record",
+		description: "Record an agent session on a worktree node",
+		flags: []flagSpec{
+			{name: "node", argKind: argActiveTarget, description: "Worktree node ID or name"},
+			{name: "agent", argKind: argAgent, description: "Agent name (agy, claude, codex, ...)"},
+			{name: "id", argKind: argFreeText, description: "Session ID"},
+			{name: "title", argKind: argFreeText, description: "Optional display title"},
+			{name: "dir", argKind: argRepoPath, description: "Mounted directory path"},
+		},
+	},
+	{
+		name:        "pick",
+		description: "Interactively pick or start an agent session (used by shims)",
+		flags: []flagSpec{
+			{name: "node", argKind: argActiveTarget, description: "Worktree node ID"},
+			{name: "agent", argKind: argAgent, description: "Agent name (agy, claude, codex)"},
+			{name: "cwd", argKind: argRepoPath, description: "Current working directory"},
+		},
+	},
 }
 
 var configSubcommands = []cmdSpec{
@@ -250,6 +297,19 @@ func Complete(args []string, ctx Context) Result {
 	rest := prevArgs[1:]
 
 	switch cmdName {
+	case "session", "sessions":
+		if len(rest) == 0 {
+			return completeCommands(sessionSubcommands, toComplete)
+		}
+		subName := rest[0]
+		if subName == "ls" {
+			subName = "list"
+		}
+		if sub := findCmdSpec(sessionSubcommands, subName); sub != nil {
+			return completeSpec(*sub, rest[1:], toComplete, ctx)
+		}
+		return Result{Directive: DirectiveNoFileComp}
+
 	case "config":
 		if len(rest) == 0 {
 			return completeCommands(configSubcommands, toComplete)
@@ -422,6 +482,10 @@ func completeArg(kind argKind, targetRef, toComplete string, ctx Context) Result
 		return completeWorktreeTargets(kind, toComplete, ctx.Nodes)
 	case argPreset:
 		return completePresets(toComplete, ctx.Config)
+	case argAgent:
+		return completeAgents(toComplete, ctx.Config)
+	case argSessionID:
+		return completeSessions(targetRef, toComplete, ctx.Nodes)
 	case argTag:
 		return completeTags(toComplete, ctx)
 	case argRepoPath:
@@ -578,6 +642,58 @@ func completePresets(toComplete string, cfg config.Config) Result {
 			desc = "Interactive Login Shell"
 		}
 		out = append(out, Candidate{Value: name, Description: desc})
+	}
+	return Result{
+		Candidates: out,
+		Directive:  DirectiveNoFileComp | DirectiveKeepOrder,
+	}
+}
+
+func completeAgents(toComplete string, cfg config.Config) Result {
+	names := cfg.PresetNames()
+	out := make([]Candidate, 0, len(names))
+	for _, name := range names {
+		p := cfg.Presets[name]
+		if strings.EqualFold(name, "shell") && strings.TrimSpace(p.Command) == "" && strings.TrimSpace(p.ResumeCommand) == "" {
+			continue
+		}
+		if !strings.HasPrefix(name, toComplete) {
+			continue
+		}
+		desc := strings.TrimSpace(p.Description)
+		if desc == "" {
+			desc = strings.TrimSpace(p.Command)
+		}
+		out = append(out, Candidate{Value: name, Description: desc})
+	}
+	return Result{
+		Candidates: out,
+		Directive:  DirectiveNoFileComp | DirectiveKeepOrder,
+	}
+}
+
+func completeSessions(targetRef, toComplete string, nodes []store.WorktreeNode) Result {
+	if targetRef == "" {
+		return Result{Directive: DirectiveNoFileComp}
+	}
+	node, ok := store.FindNode(nodes, targetRef)
+	if !ok || len(node.Sessions) == 0 {
+		return Result{Directive: DirectiveNoFileComp}
+	}
+	out := make([]Candidate, 0, len(node.Sessions))
+	for _, s := range node.Sessions {
+		if s.ID == "" || !strings.HasPrefix(s.ID, toComplete) {
+			continue
+		}
+		desc := s.Agent
+		if t := strings.TrimSpace(s.Title); t != "" {
+			if desc != "" {
+				desc = "[" + desc + "] " + t
+			} else {
+				desc = t
+			}
+		}
+		out = append(out, Candidate{Value: s.ID, Description: desc})
 	}
 	return Result{
 		Candidates: out,

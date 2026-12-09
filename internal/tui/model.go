@@ -51,6 +51,7 @@ type Model struct {
 	newModal      newModalState
 	forkModal     forkModalState
 	projectsModal projectsModalState
+	resumeModal   resumeModalState
 	settingsModal settingsModalState
 	tagInput      textinput.Model
 	targetNode  daemon.NodeView
@@ -95,6 +96,14 @@ type mergeDoneMsg struct {
 type configSavedMsg struct {
 	resp daemon.ConfigResponse
 	err  error
+}
+
+type sessionsLoadedMsg struct {
+	node              daemon.NodeView
+	resp              daemon.SessionsResponse
+	openPaneIfTabOpen bool
+	autoFocusIfEmpty  bool
+	err               error
 }
 
 type clearToastMsg struct {
@@ -380,6 +389,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(m.setToast(toast, false), m.fetchStateCmd())
 
+	case sessionsLoadedMsg:
+		m.busy = false
+		m.busyLabel = ""
+		if msg.err != nil {
+			if msg.autoFocusIfEmpty {
+				m.busy = true
+				m.busyLabel = fmt.Sprintf("Opening %q...", msg.node.Node.Name)
+				return m, tea.Batch(m.spinner.Tick, m.focusWorktreeCmd(msg.node.Node.ID, daemon.FocusWorktreeRequest{NewSession: true}, true))
+			}
+			return m, m.setToast("Load sessions failed: "+msg.err.Error(), true)
+		}
+		if msg.autoFocusIfEmpty && len(msg.resp.Sessions) == 0 {
+			m.busy = true
+			m.busyLabel = fmt.Sprintf("Opening %q...", msg.node.Node.Name)
+			return m, tea.Batch(m.spinner.Tick, m.focusWorktreeCmd(msg.node.Node.ID, daemon.FocusWorktreeRequest{NewSession: true}, true))
+		}
+		presetName := msg.node.Node.Preset
+		if presetName == "" {
+			presetName = m.state.DefaultPreset
+		}
+		m.resumeModal = initResumeModal(msg.node, msg.resp.Sessions, presetName, msg.openPaneIfTabOpen)
+		m.modal = modalResume
+		return m, nil
+
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
@@ -488,6 +521,38 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, cmd
 
+	case modalResume:
+		action := m.resumeModal.update(msg)
+		switch action.kind {
+		case resumeActionClose:
+			m.modal = modalNone
+			return m, nil
+		case resumeActionResume:
+			nodeID := m.resumeModal.node.Node.ID
+			openPane := m.resumeModal.openPaneIfTabOpen
+			m.modal = modalNone
+			m.busy = true
+			m.busyLabel = fmt.Sprintf("Resuming %s session...", action.agent)
+			return m, tea.Batch(m.spinner.Tick, m.focusWorktreeCmd(nodeID, daemon.FocusWorktreeRequest{
+				SessionID:         action.sessionID,
+				Agent:             action.agent,
+				MountDir:          action.mountDir,
+				OpenPaneIfTabOpen: openPane,
+			}, true))
+		case resumeActionNew:
+			nodeID := m.resumeModal.node.Node.ID
+			nodeName := m.resumeModal.node.Node.Name
+			openPane := m.resumeModal.openPaneIfTabOpen
+			m.modal = modalNone
+			m.busy = true
+			m.busyLabel = fmt.Sprintf("Starting new session in %q...", nodeName)
+			return m, tea.Batch(m.spinner.Tick, m.focusWorktreeCmd(nodeID, daemon.FocusWorktreeRequest{
+				NewSession:        true,
+				OpenPaneIfTabOpen: openPane,
+			}, true))
+		}
+		return m, nil
+
 	case modalFork:
 		submit, cancel, cmd := m.forkModal.update(msg)
 		if cancel {
@@ -582,7 +647,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if parentID != "" {
 				m.busy = true
 				m.busyLabel = fmt.Sprintf("Focusing parent %q...", m.mergeResult.ParentName)
-				return m, tea.Batch(m.spinner.Tick, m.focusWorktreeCmd(parentID, true))
+				return m, tea.Batch(m.spinner.Tick, m.focusWorktreeCmd(parentID, daemon.FocusWorktreeRequest{}, true))
 			}
 			return m, nil
 		case "a":
@@ -736,9 +801,43 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if r.View.Node.Archived {
 			return m, m.setToast(fmt.Sprintf("Worktree is archived — press %q to unarchive first", config.PrimaryKey(kb.Unarchive)), true)
 		}
+		// If tab is already open or worktree is not yet mounted, focus/mount directly.
+		if r.View.TabOpen || !r.View.Mounted {
+			m.busy = true
+			m.busyLabel = fmt.Sprintf("Opening %q...", r.View.Node.Name)
+			return m, tea.Batch(m.spinner.Tick, m.focusWorktreeCmd(r.View.Node.ID, daemon.FocusWorktreeRequest{}, true))
+		}
+		// Mounted worktree with closed tab: respect resume_policy.
+		policy := strings.ToLower(strings.TrimSpace(m.state.ResumePolicy))
+		switch policy {
+		case "new":
+			m.busy = true
+			m.busyLabel = fmt.Sprintf("Opening %q...", r.View.Node.Name)
+			return m, tea.Batch(m.spinner.Tick, m.focusWorktreeCmd(r.View.Node.ID, daemon.FocusWorktreeRequest{NewSession: true}, true))
+		case "last":
+			m.busy = true
+			m.busyLabel = fmt.Sprintf("Resuming %q...", r.View.Node.Name)
+			return m, tea.Batch(m.spinner.Tick, m.focusWorktreeCmd(r.View.Node.ID, daemon.FocusWorktreeRequest{ResumeLast: true}, true))
+		default: // "ask"
+			m.busy = true
+			m.busyLabel = fmt.Sprintf("Checking sessions for %q...", r.View.Node.Name)
+			return m, tea.Batch(m.spinner.Tick, m.fetchSessionsCmd(r.View, false, true))
+		}
+
+	case config.MatchKey(key, kb.Resume):
+		nv, ok := m.selectedNode()
+		if !ok {
+			return m, m.setToast("Select a worktree to resume a session", true)
+		}
+		if nv.Node.Archived {
+			return m, m.setToast("Unarchive worktree before resuming sessions", true)
+		}
+		if !nv.Mounted {
+			return m, m.setToast(fmt.Sprintf("Worktree is not mounted — press %s to mount first", config.PrimaryKey(kb.Focus)), true)
+		}
 		m.busy = true
-		m.busyLabel = fmt.Sprintf("Opening %q...", r.View.Node.Name)
-		return m, tea.Batch(m.spinner.Tick, m.focusWorktreeCmd(r.View.Node.ID, true))
+		m.busyLabel = fmt.Sprintf("Loading sessions for %q...", nv.Node.Name)
+		return m, tea.Batch(m.spinner.Tick, m.fetchSessionsCmd(nv, true, false))
 
 	case config.MatchKey(key, kb.New):
 		m.newModal = initNewModal(m.state.Repos, m.state.PresetOrder, m.state.DefaultPreset)
@@ -977,13 +1076,13 @@ func (m Model) forkWorktreeCmd(parentID string, req daemon.ForkWorktreeRequest) 
 	}
 }
 
-func (m Model) focusWorktreeCmd(id string, closeAfter bool) tea.Cmd {
+func (m Model) focusWorktreeCmd(id string, req daemon.FocusWorktreeRequest, closeAfter bool) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		var resp daemon.ActionNodeResponse
-		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/focus", nil, &resp); err != nil {
+		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/focus", req, &resp); err != nil {
 			return actionDoneMsg{err: err}
 		}
 		if !resp.TabOpened && resp.Notice != "" {
@@ -1002,6 +1101,26 @@ func (m Model) focusWorktreeCmd(id string, closeAfter bool) tea.Cmd {
 			refresh:     true,
 			selectID:    id,
 			closeOnDone: closeAfter && resp.TabOpened,
+		}
+	}
+}
+
+func (m Model) fetchSessionsCmd(nv daemon.NodeView, openPaneIfTabOpen bool, autoFocusIfEmpty bool) tea.Cmd {
+	c := m.client
+	return func() tea.Msg {
+		if c == nil {
+			return sessionsLoadedMsg{node: nv, openPaneIfTabOpen: openPaneIfTabOpen, autoFocusIfEmpty: autoFocusIfEmpty, err: fmt.Errorf("daemon client not initialized")}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var resp daemon.SessionsResponse
+		err := c.GetJSON(ctx, "/api/worktrees/"+nv.Node.ID+"/sessions", &resp)
+		return sessionsLoadedMsg{
+			node:              nv,
+			resp:              resp,
+			openPaneIfTabOpen: openPaneIfTabOpen,
+			autoFocusIfEmpty:  autoFocusIfEmpty,
+			err:               err,
 		}
 	}
 }
@@ -1213,6 +1332,8 @@ func (m Model) View() string {
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.forkModal.view())
 	case modalProjects:
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.projectsModal.view())
+	case modalResume:
+		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.resumeModal.view())
 	case modalTag:
 		body := styleModalTitle.Render("Edit Tag / Group") + "\n\n" +
 			styleMuted.Render("Worktree: "+m.targetNode.Node.Name) + "\n\n" +
@@ -1551,6 +1672,9 @@ func (m Model) renderDetailPane(paneW, paneH int) string {
 		writeKV("Mount", n.MountDir)
 	}
 	writeKV("Tab", n.TabName)
+	if nv.Mounted && nv.SessionCount > 0 {
+		writeKV("Sessions", fmt.Sprintf("%d resumable (%s resume)", nv.SessionCount, config.PrimaryKey(kb.Resume)))
+	}
 	if n.HandoffFile != "" {
 		writeKV("Handoff", n.HandoffFile)
 	}
@@ -1641,6 +1765,7 @@ func (m Model) renderFooter(w int) string {
 	kb := m.keybindings()
 	hints := []struct{ k, d string }{
 		{config.PrimaryKey(kb.Focus), "focus"},
+		{config.PrimaryKey(kb.Resume), "resume"},
 		{config.PrimaryKey(kb.Unmount), "unmount"},
 		{config.PrimaryKey(kb.New), "new"},
 		{config.PrimaryKey(kb.Fork), "fork"},

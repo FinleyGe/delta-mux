@@ -28,7 +28,8 @@ func CDPathParents(mountDirs []string) []string {
 
 const agentShimScript = `#!/bin/sh
 # Managed by delta-mux. Transparently injects --add-dir for all other mounted worktrees
-# in the current delta-mux workspace. Set DELTA_MUX_NO_SHIM=1 to bypass.
+# in the current delta-mux workspace, and prompts to resume previous sessions when invoked
+# interactively with no arguments. Set DELTA_MUX_NO_SHIM=1 or DELTA_MUX_NO_RESUME=1 to bypass.
 set -u
 
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -88,6 +89,9 @@ if [ "$SKIP" = "0" ] && [ "$#" -gt 0 ]; then
     claude:agents|claude:attach|claude:auth|claude:auto-mode|claude:doctor|claude:gateway|claude:import|claude:install|claude:logs|claude:mcp|claude:plugin|claude:plugins|claude:purge|claude:respawn|claude:rm|claude:setup-token|claude:stop|claude:kill|claude:ultrareview|claude:update|claude:upgrade)
       SKIP=1
       ;;
+    codex:agents|codex:app-server|codex:apply|codex:archive|codex:cloud|codex:completion|codex:debug|codex:delete|codex:exec|codex:features|codex:help|codex:login|codex:logout|codex:mcp|codex:mcp-server|codex:migrate-rollouts|codex:queue|codex:sandbox|codex:unarchive)
+      SKIP=1
+      ;;
   esac
 fi
 
@@ -95,9 +99,68 @@ if [ "$SKIP" = "1" ]; then
   exec "$REAL_BIN" "$@"
 fi
 
-DIRS_FILE=${DELTA_MUX_DIRS_FILE:-}
 CUR_PWD=$(pwd 2>/dev/null || true)
 CUR_PHYS=$(pwd -P 2>/dev/null || true)
+
+# Interactive session resume picker when invoked bare inside a delta-mux worktree tab.
+if [ "$#" -eq 0 ] && [ "${DELTA_MUX_NO_RESUME:-}" != "1" ] && [ -n "${DELTA_MUX_NODE_ID:-}" ]; then
+  IS_TTY=0
+  if [ "${DELTA_MUX_FORCE_TTY:-}" = "1" ]; then
+    IS_TTY=1
+  elif [ -t 0 ] && [ -t 1 ]; then
+    IS_TTY=1
+  fi
+  if [ "$IS_TTY" = "1" ]; then
+    DM_BIN=${DELTA_MUX_BIN:-}
+    if [ -z "$DM_BIN" ]; then
+      DM_BIN=$(PATH="$CLEAN_PATH" command -v delta-mux 2>/dev/null || true)
+    fi
+    if [ -n "$DM_BIN" ] && [ -x "$DM_BIN" ]; then
+      PICK_OUT=$("$DM_BIN" session pick --node "$DELTA_MUX_NODE_ID" --agent "$TOOL_NAME" --cwd "$CUR_PWD" || true)
+      PICK_ACTION=""
+      PICK_ID=""
+      if [ -n "$PICK_OUT" ]; then
+        IFS=' ' read -r PICK_ACTION PICK_ID _ <<EOF
+$PICK_OUT
+EOF
+      fi
+      case "$PICK_ACTION" in
+        cancel)
+          exit 0
+          ;;
+        resume)
+          if [ -n "$PICK_ID" ]; then
+            case "$TOOL_NAME" in
+              codex)
+                set -- resume "$PICK_ID"
+                ;;
+              *)
+                set -- -r "$PICK_ID"
+                ;;
+            esac
+          fi
+          ;;
+        new)
+          if [ "$TOOL_NAME" = "claude" ] && [ -n "$PICK_ID" ]; then
+            set -- --session-id "$PICK_ID"
+          fi
+          ;;
+      esac
+    fi
+  fi
+fi
+
+CODEX_SUB=""
+if [ "$TOOL_NAME" = "codex" ] && [ "$#" -gt 0 ]; then
+  case "$1" in
+    resume|fork)
+      CODEX_SUB=$1
+      shift
+      ;;
+  esac
+fi
+
+DIRS_FILE=${DELTA_MUX_DIRS_FILE:-}
 ORIG_N=$#
 ADDED=0
 
@@ -150,10 +213,14 @@ if [ "$ADDED" -gt 0 ]; then
   done
 fi
 
+if [ -n "$CODEX_SUB" ]; then
+  set -- "$CODEX_SUB" "$@"
+fi
+
 exec "$REAL_BIN" "$@"
 `
 
-// EnsureShims creates tab-local wrapper shims for agy and claude in shimDir.
+// EnsureShims creates tab-local wrapper shims for agy, claude, and codex in shimDir.
 func EnsureShims(shimDir string) error {
 	if strings.TrimSpace(shimDir) == "" {
 		return nil
@@ -161,7 +228,7 @@ func EnsureShims(shimDir string) error {
 	if err := os.MkdirAll(shimDir, 0o755); err != nil {
 		return fmt.Errorf("create shim dir: %w", err)
 	}
-	for _, name := range []string{"agy", "claude"} {
+	for _, name := range []string{"agy", "claude", "codex"} {
 		p := filepath.Join(shimDir, name)
 		if err := os.WriteFile(p, []byte(agentShimScript), 0o755); err != nil {
 			return fmt.Errorf("write %s shim: %w", name, err)

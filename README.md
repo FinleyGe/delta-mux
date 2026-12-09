@@ -15,7 +15,8 @@ Inspired by Delta's threads sidebar, with one strict rule: **every sidebar item 
 ## Features
 
 - **1 Item = 1 Isolated Delta Worktree**: Root worktrees and forked subtrees (`delta thread fork --subthread`, never `--shared-worktrees`) each get their own isolated timeline and mounted checkout.
-- **Multi-Project Worktrees with Zero Memorization**: Attach multiple repositories to a single thread (in `n` or `P`). Inside any tab, jump between mounted repos with plain `cd <repo>` (tab-local `CDPATH`), run `agy` / `claude` directly to auto-inject `--add-dir` for all other attached repos (live-updated on attach/detach), or press `P` → `Enter` in the TUI to open a tiled Zellij pane directly in that project.
+- **Multi-Project Worktrees with Zero Memorization**: Attach multiple repositories to a single thread (in `n` or `P`). Inside any tab, jump between mounted repos with plain `cd <repo>` (tab-local `CDPATH`), run `agy` / `claude` / `codex` directly to auto-inject `--add-dir` for all other attached repos (live-updated on attach/detach), or press `P` → `Enter` in the TUI to open a tiled Zellij pane directly in that project.
+- **Multi-Session Agent Resume (`agy`, `claude`, `codex` + custom presets)**: Re-running bare `agy`, `claude`, or `codex` inside a worktree tab — or reopening a closed tab / pressing `R` in the TUI — lets you pick from previous conversations created in the current mounted worktree (or start a fresh one). Configurable via `resume_policy` (`"ask"` / `"last"` / `"new"`) and `[presets.<name>].resume_command`.
 - **Hierarchical Collapsible Tree Sidebar**: Grouped by **Tag** (`Feat`, `Perf`, `Untagged`) or **Repo** (toggle with `g`), with parent → child hierarchy navigation (`j/k` within the current level, `h/l` across parent/child levels), live multi-repo git dirty indicators, and fuzzy filtering (`/`).
 - **Configurable Agent Presets & Auto Fork Handoff**: Define presets (`agy`, `claude`, `codex`, `shell`, or custom scripts) and per-repo defaults in `~/.config/delta-mux/config.toml`. Forking automatically generates a `handoff.md` (parent thread summary + `git diff --stat` + subtask prompt) exposed via `$WT_HANDOFF_FILE`.
 - **Diff Preview & Merge with Conflict Handoff**: Preview merges with `delta worktree diff --merge` inside a scrollable colored diff viewer (`d`), merge into parent (`m`), and on conflicts automatically copy a ready-to-paste conflict resolution prompt to your clipboard (`pbcopy`) and jump straight to the parent tab.
@@ -69,7 +70,8 @@ delta-mux
 | --- | --- |
 | `j` / `k` / `↑` / `↓` | Move up / down within the current hierarchy level (groups, root worktrees, or child worktrees) |
 | `h` / `l` / `←` / `→` | Go up to parent level (or collapse group) / expand & enter child level |
-| `Enter` | Focus/open the selected worktree's Zellij tab (or toggle group) |
+| `Enter` | Focus/open the selected worktree's Zellij tab (prompts to resume if closed & sessions exist) |
+| `R` | Resume a previous agent session in this mounted worktree (opens a new pane if tab is already open) |
 | `n` | Create a new root worktree (supports selecting multiple repositories) |
 | `f` | Fork selected worktree into an isolated child + generate `handoff.md` |
 | `P` | Manage / switch attached projects (`Enter` opens a project pane, `d` detaches, `Tab` attaches) |
@@ -134,6 +136,8 @@ delta-mux archive oauth-pkce                                  # Gracefully unmou
 delta-mux unarchive oauth-pkce                                # Restore archived worktree & remount
 delta-mux open oauth-pkce                                     # Open thread in Delta Desktop
 delta-mux adopt <thread-id> [--name <name>] [--tag <tag>]     # Import an existing Delta thread
+delta-mux resume oauth-pkce [--session <id>] [--agent <name>] # Resume a previous agent session
+delta-mux session list oauth-pkce [--agent agy] [--json]      # List resumable sessions for a mounted worktree
 delta-mux completion <zsh|bash|fish>                          # Generate shell completion script
 delta-mux doctor                                              # Check delta, zellij, config, and daemon health
 ```
@@ -161,6 +165,7 @@ Press `s` (or `,`) inside the TUI to edit the default preset, per-preset startup
 mux = "zellij"
 zellij_session = "delta-mux"
 default_preset = "agy"
+resume_policy = "ask" # "ask" | "last" | "new"
 
 [[repos]]
 name = "my-api"
@@ -178,11 +183,19 @@ default_tag = "Feat"
 description = "Antigravity CLI"
 command = "agy"
 fork_command = 'agy -i "Please read $WT_HANDOFF_FILE and continue the subtask described there."'
+resume_command = "agy -r $WT_SESSION_ID"
 
 [presets.claude]
 description = "Claude Code CLI"
 command = "claude"
 fork_command = 'claude "Read $WT_HANDOFF_FILE and continue the subtask described there."'
+resume_command = "claude -r $WT_SESSION_ID"
+
+[presets.codex]
+description = "OpenAI Codex CLI"
+command = "codex"
+fork_command = 'codex "Read $WT_HANDOFF_FILE and continue the subtask described there."'
+resume_command = "codex resume $WT_SESSION_ID"
 
 [presets.shell]
 description = "Interactive Login Shell"
@@ -192,6 +205,7 @@ fork_command = ""
 # All TUI shortcuts are customizable (run `delta-mux config show` to inspect all keys):
 [keybindings]
 focus = ["enter"]
+resume = ["R"]
 unmount = ["x"]
 settings = ["s", ","]
 help = ["?"]
