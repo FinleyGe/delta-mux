@@ -1163,9 +1163,9 @@ func renderHelpModal(snap daemon.StateSnapshot, maxW, maxH int) string {
 	}
 
 	navItems := []bindItem{
-		{config.FormatKeys(kb.Up) + ", " + config.FormatKeys(kb.Down), "Move up / down in current level"},
-		{config.FormatKeys(kb.Left) + ", " + config.FormatKeys(kb.Right), "Go up a level / enter child level"},
-		{config.FormatKeys(kb.ToggleGroup), "Collapse / expand group"},
+		{config.FormatKeys(kb.Up) + ", " + config.FormatKeys(kb.Down), "Move up / down"},
+		{config.FormatKeys(kb.Left) + ", " + config.FormatKeys(kb.Right), "Collapse or parent / expand or child"},
+		{config.FormatKeys(kb.ToggleGroup), "Collapse / expand group or subthreads"},
 		{config.FormatKeys(kb.Group), "Toggle grouping (Tag ↔ Repo)"},
 		{config.FormatKeys(kb.Filter), "Filter worktrees"},
 		{config.FormatKeys(kb.ShowArchived), "Show / hide archived"},

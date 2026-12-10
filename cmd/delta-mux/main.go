@@ -169,7 +169,7 @@ func cmdUp(args []string) error {
 
 	// If already inside a Zellij session, open the TUI directly instead of nesting Zellij.
 	if os.Getenv("ZELLIJ") != "" {
-		return tui.Run(tui.Options{Client: client, Theme: cfg.Theme})
+		return tui.Run(tui.Options{Client: client, DataDir: config.DataDir(), Theme: cfg.Theme})
 	}
 
 	drv := mux.NewZellijDriver("", cfg.ZellijSession, store.LauncherDir(config.DataDir()))
@@ -252,6 +252,7 @@ func cmdTUI(args []string) error {
 
 	err = tui.Run(tui.Options{
 		Client:        client,
+		DataDir:       config.DataDir(),
 		CloseOnSelect: *closeOnSelect,
 		Theme:         cfg.Theme,
 		Context:       sigCtx,

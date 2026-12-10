@@ -22,6 +22,25 @@ func (g GroupMode) Label() string {
 	return "Tag"
 }
 
+func (g GroupMode) Key() string {
+	if g == GroupByRepo {
+		return "repo"
+	}
+	return "tag"
+}
+
+// ParseGroupMode parses a persisted group mode key ("tag" or "repo").
+func ParseGroupMode(s string) (GroupMode, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "repo":
+		return GroupByRepo, true
+	case "tag":
+		return GroupByTag, true
+	default:
+		return GroupByTag, false
+	}
+}
+
 // RowKind distinguishes collapsible group headers from worktree nodes.
 type RowKind int
 
@@ -32,12 +51,13 @@ const (
 
 // TreeRow is one flattened visible line item in the sidebar tree.
 type TreeRow struct {
-	Kind        RowKind
-	GroupKey    string
-	GroupCount  int
-	Collapsed   bool
-	ParentIdx   int
-	HasChildren bool
+	Kind            RowKind
+	GroupKey        string
+	GroupCount      int
+	Collapsed       bool
+	ParentIdx       int
+	HasChildren     bool
+	DescendantCount int
 
 	View       daemon.NodeView
 	Depth      int
@@ -45,9 +65,16 @@ type TreeRow struct {
 }
 
 // BuildTreeRows produces the Delta-sidebar-inspired collapsible grouped tree.
-// Root nodes (and orphans whose parent isn't visible) sit under their Tag or Repo group,
-// with forked child worktrees indented directly below their parent.
-func BuildTreeRows(nodes []daemon.NodeView, mode GroupMode, collapsed map[string]bool, filter string, showArchived bool) []TreeRow {
+// Top-level Tag/Repo groups default to expanded, while forked child subthreads default to collapsed
+// unless listed in expandedNodes (or auto-expanded while filtering).
+func BuildTreeRows(
+	nodes []daemon.NodeView,
+	mode GroupMode,
+	collapsedGroups map[string]bool,
+	expandedNodes map[string]bool,
+	filter string,
+	showArchived bool,
+) []TreeRow {
 	filterLower := strings.ToLower(strings.TrimSpace(filter))
 
 	visibleByID := make(map[string]daemon.NodeView, len(nodes))
@@ -159,18 +186,26 @@ func BuildTreeRows(nodes []daemon.NodeView, mode GroupMode, collapsed map[string
 	})
 
 	var rows []TreeRow
-	var appendSubtree func(nv daemon.NodeView, parentIdx, depth int, prefix string)
-	appendSubtree = func(nv daemon.NodeView, parentIdx, depth int, prefix string) {
+	var appendSubtree func(nv daemon.NodeView, parentIdx, depth int, linePrefix, childBase string)
+	appendSubtree = func(nv daemon.NodeView, parentIdx, depth int, linePrefix, childBase string) {
 		kids := filterKids(childrenMap[nv.Node.ID], includeID)
+		descCount := countIncluded(nv.Node.ID, childrenMap, includeID) - 1
+		hasChildren := len(kids) > 0
+		isCollapsed := hasChildren && !expandedNodes[nv.Node.ID] && filterLower == ""
 		myIdx := len(rows)
 		rows = append(rows, TreeRow{
-			Kind:        RowNode,
-			ParentIdx:   parentIdx,
-			HasChildren: len(kids) > 0,
-			View:        nv,
-			Depth:       depth,
-			TreePrefix:  prefix,
+			Kind:            RowNode,
+			Collapsed:       isCollapsed,
+			ParentIdx:       parentIdx,
+			HasChildren:     hasChildren,
+			DescendantCount: descCount,
+			View:            nv,
+			Depth:           depth,
+			TreePrefix:      linePrefix,
 		})
+		if isCollapsed {
+			return
+		}
 		for i, ch := range kids {
 			isLast := i == len(kids)-1
 			branch := "├─ "
@@ -179,13 +214,7 @@ func BuildTreeRows(nodes []daemon.NodeView, mode GroupMode, collapsed map[string
 				branch = "└─ "
 				childIndent = "   "
 			}
-			nextPrefix := prefix + branch
-			if depth == 0 {
-				nextPrefix = branch
-				appendSubtreeWithBase(ch, myIdx, depth+1, nextPrefix, childIndent, childrenMap, includeID, &rows)
-			} else {
-				appendSubtreeWithBase(ch, myIdx, depth+1, nextPrefix, prefix+childIndent, childrenMap, includeID, &rows)
-			}
+			appendSubtree(ch, myIdx, depth+1, childBase+branch, childBase+childIndent)
 		}
 	}
 
@@ -196,7 +225,7 @@ func BuildTreeRows(nodes []daemon.NodeView, mode GroupMode, collapsed map[string
 		for _, r := range roots {
 			totalInGroup += countIncluded(r.Node.ID, childrenMap, includeID)
 		}
-		isCollapsed := collapsed[gk] && filterLower == ""
+		isCollapsed := collapsedGroups[gk] && filterLower == ""
 		groupIdx := len(rows)
 		rows = append(rows, TreeRow{
 			Kind:        RowGroup,
@@ -210,84 +239,10 @@ func BuildTreeRows(nodes []daemon.NodeView, mode GroupMode, collapsed map[string
 			continue
 		}
 		for _, r := range roots {
-			appendSubtree(r, groupIdx, 0, "")
+			appendSubtree(r, groupIdx, 0, "", "")
 		}
 	}
 	return rows
-}
-
-func appendSubtreeWithBase(
-	nv daemon.NodeView,
-	parentIdx int,
-	depth int,
-	linePrefix string,
-	childBase string,
-	childrenMap map[string][]daemon.NodeView,
-	includeID map[string]bool,
-	rows *[]TreeRow,
-) {
-	kids := filterKids(childrenMap[nv.Node.ID], includeID)
-	myIdx := len(*rows)
-	*rows = append(*rows, TreeRow{
-		Kind:        RowNode,
-		ParentIdx:   parentIdx,
-		HasChildren: len(kids) > 0,
-		View:        nv,
-		Depth:       depth,
-		TreePrefix:  linePrefix,
-	})
-	for i, ch := range kids {
-		isLast := i == len(kids)-1
-		branch := "├─ "
-		nextBase := childBase + "│  "
-		if isLast {
-			branch = "└─ "
-			nextBase = childBase + "   "
-		}
-		appendSubtreeWithBase(ch, myIdx, depth+1, childBase+branch, nextBase, childrenMap, includeID, rows)
-	}
-}
-
-// MoveSiblingDown returns the index of the next sibling sharing the same parent as rows[cur],
-// or cur if already at the last sibling in this level.
-func MoveSiblingDown(rows []TreeRow, cur int) int {
-	if cur < 0 || cur >= len(rows) {
-		return cur
-	}
-	parent := rows[cur].ParentIdx
-	for i := cur + 1; i < len(rows); i++ {
-		if rows[i].ParentIdx == parent {
-			return i
-		}
-		if parent != -1 {
-			// Stopped leaving our parent's subtree once we reach another group or a shallower node.
-			if rows[i].Kind == RowGroup {
-				break
-			}
-			if rows[cur].Kind == RowNode && rows[i].Depth < rows[cur].Depth {
-				break
-			}
-		}
-	}
-	return cur
-}
-
-// MoveSiblingUp returns the index of the previous sibling sharing the same parent as rows[cur],
-// or cur if already at the first sibling in this level.
-func MoveSiblingUp(rows []TreeRow, cur int) int {
-	if cur < 0 || cur >= len(rows) {
-		return cur
-	}
-	parent := rows[cur].ParentIdx
-	for i := cur - 1; i >= 0; i-- {
-		if rows[i].ParentIdx == parent {
-			return i
-		}
-		if i == parent {
-			break
-		}
-	}
-	return cur
 }
 
 // FirstChildIndex returns the index of the first direct visible child of rows[cur].

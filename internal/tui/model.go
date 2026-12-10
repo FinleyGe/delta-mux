@@ -22,6 +22,7 @@ import (
 // Options configures the Bubbletea TUI.
 type Options struct {
 	Client        *daemon.IPCClient
+	DataDir       string
 	CloseOnSelect bool
 	Theme         string
 	Context       context.Context
@@ -30,6 +31,7 @@ type Options struct {
 // Model is the main Bubbletea state machine for delta-mux.
 type Model struct {
 	client        *daemon.IPCClient
+	dataDir       string
 	closeOnSelect bool
 
 	width  int
@@ -40,9 +42,10 @@ type Model struct {
 	cursor       int
 	scrollOffset int
 
-	groupMode    GroupMode
-	collapsed    map[string]bool
-	showArchived bool
+	groupMode     GroupMode
+	collapsed     map[string]bool
+	expandedNodes map[string]bool
+	showArchived  bool
 
 	filtering   bool
 	filterInput textinput.Model
@@ -132,11 +135,20 @@ func New(opts Options) Model {
 	ti.Width = 42
 	styleTextInput(&ti)
 
+	groupMode := GroupByTag
+	if opts.DataDir != "" {
+		if gm, ok := ParseGroupMode(loadTUIPrefs(opts.DataDir).GroupMode); ok {
+			groupMode = gm
+		}
+	}
+
 	return Model{
 		client:        opts.Client,
+		dataDir:       opts.DataDir,
 		closeOnSelect: opts.CloseOnSelect,
-		groupMode:     GroupByTag,
+		groupMode:     groupMode,
 		collapsed:     make(map[string]bool),
+		expandedNodes: make(map[string]bool),
 		filterInput:   fi,
 		tagInput:      ti,
 		spinner:       sp,
@@ -178,19 +190,57 @@ func (m Model) fetchStateCmd() tea.Cmd {
 	}
 }
 
+func (m *Model) expandAncestorsFor(nodeID string) {
+	if nodeID == "" {
+		return
+	}
+	if m.collapsed == nil {
+		m.collapsed = make(map[string]bool)
+	}
+	if m.expandedNodes == nil {
+		m.expandedNodes = make(map[string]bool)
+	}
+	byID := make(map[string]daemon.NodeView, len(m.state.Nodes))
+	for _, nv := range m.state.Nodes {
+		byID[nv.Node.ID] = nv
+	}
+	cur, ok := byID[nodeID]
+	if !ok {
+		return
+	}
+	visited := map[string]bool{nodeID: true}
+	for cur.Node.ParentID != "" {
+		pid := cur.Node.ParentID
+		if visited[pid] {
+			break
+		}
+		visited[pid] = true
+		parent, ok := byID[pid]
+		if !ok {
+			break
+		}
+		if !m.showArchived && parent.Node.Archived {
+			break
+		}
+		m.expandedNodes[pid] = true
+		cur = parent
+	}
+	m.collapsed[groupKeyFor(cur, m.groupMode)] = false
+}
+
 func (m *Model) rebuildRows(keepSelectID string) {
 	selectedID := keepSelectID
 	selectedGroupKey := ""
-	if selectedID == "" {
-		if r, ok := m.selectedRow(); ok {
-			if r.Kind == RowNode {
-				selectedID = r.View.Node.ID
-			} else if r.Kind == RowGroup {
-				selectedGroupKey = r.GroupKey
-			}
+	if keepSelectID != "" {
+		m.expandAncestorsFor(keepSelectID)
+	} else if r, ok := m.selectedRow(); ok {
+		if r.Kind == RowNode {
+			selectedID = r.View.Node.ID
+		} else if r.Kind == RowGroup {
+			selectedGroupKey = r.GroupKey
 		}
 	}
-	m.rows = BuildTreeRows(m.state.Nodes, m.groupMode, m.collapsed, m.filterInput.Value(), m.showArchived)
+	m.rows = BuildTreeRows(m.state.Nodes, m.groupMode, m.collapsed, m.expandedNodes, m.filterInput.Value(), m.showArchived)
 	if len(m.rows) == 0 {
 		m.cursor = 0
 		m.scrollOffset = 0
@@ -745,11 +795,15 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case config.MatchKey(key, kb.Down):
-		m.cursor = MoveSiblingDown(m.rows, m.cursor)
+		if m.cursor < len(m.rows)-1 {
+			m.cursor++
+		}
 		return m, nil
 
 	case config.MatchKey(key, kb.Up):
-		m.cursor = MoveSiblingUp(m.rows, m.cursor)
+		if m.cursor > 0 {
+			m.cursor--
+		}
 		return m, nil
 
 	case config.MatchKey(key, kb.Right):
@@ -760,6 +814,12 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if r.Kind == RowGroup && r.Collapsed {
 			m.collapsed[r.GroupKey] = false
 			m.rebuildRows("")
+			return m, nil
+		}
+		if r.Kind == RowNode && r.HasChildren && r.Collapsed {
+			m.expandedNodes[r.View.Node.ID] = true
+			m.rebuildRows("")
+			return m, nil
 		}
 		if childIdx, ok := FirstChildIndex(m.rows, m.cursor); ok {
 			m.cursor = childIdx
@@ -771,19 +831,36 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if !ok {
 			return m, nil
 		}
-		if parentIdx, ok := ParentIndex(m.rows, m.cursor); ok {
-			m.cursor = parentIdx
-			return m, nil
-		}
 		if r.Kind == RowGroup && !r.Collapsed {
 			m.collapsed[r.GroupKey] = true
 			m.rebuildRows("")
+			return m, nil
+		}
+		if r.Kind == RowNode && r.HasChildren && !r.Collapsed {
+			delete(m.expandedNodes, r.View.Node.ID)
+			m.rebuildRows("")
+			return m, nil
+		}
+		if parentIdx, ok := ParentIndex(m.rows, m.cursor); ok {
+			m.cursor = parentIdx
 		}
 		return m, nil
 
 	case config.MatchKey(key, kb.ToggleGroup):
-		if r, ok := m.selectedRow(); ok && r.Kind == RowGroup {
+		r, ok := m.selectedRow()
+		if !ok {
+			return m, nil
+		}
+		if r.Kind == RowGroup {
 			m.collapsed[r.GroupKey] = !m.collapsed[r.GroupKey]
+			m.rebuildRows("")
+		} else if r.Kind == RowNode && r.HasChildren {
+			id := r.View.Node.ID
+			if m.expandedNodes[id] {
+				delete(m.expandedNodes, id)
+			} else {
+				m.expandedNodes[id] = true
+			}
 			m.rebuildRows("")
 		}
 		return m, nil
@@ -992,6 +1069,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else {
 			m.groupMode = GroupByTag
 		}
+		_ = saveTUIPrefs(m.dataDir, tuiPrefs{GroupMode: m.groupMode.Key()})
 		m.rebuildRows("")
 		return m, m.setToast("Grouped by "+m.groupMode.Label(), false)
 
@@ -1519,23 +1597,40 @@ func (m Model) renderTreePane(paneW, paneH int) string {
 			nv := r.View
 			dot := m.nodeStatusDot(nv)
 			prefix := r.TreePrefix
+			if r.HasChildren {
+				if r.Collapsed {
+					prefix += "▸ "
+				} else {
+					prefix += "▾ "
+				}
+			} else if r.Depth == 0 {
+				prefix += "  "
+			}
 			title := nv.Node.Name
 			if nv.Node.Archived {
 				title += " [archived]"
 			}
+			countSuffix := ""
+			countW := 0
+			if r.HasChildren && r.DescendantCount > 0 {
+				countSuffix = fmt.Sprintf(" (%d)", r.DescendantCount)
+				countW = runewidth.StringWidth(countSuffix)
+			}
 			line1Plain := prefix + title
-			avail := innerW - 3
+			avail := innerW - 3 - countW
 			if avail < 10 {
-				avail = 10
+				countSuffix = ""
+				avail = max(10, innerW-3)
 			}
 			line1Trimmed := padOrTrim(line1Plain, avail)
-			rowLine := line1Trimmed + " " + dot
-			if selected {
-				rowLine = styleRowSelected.Render(line1Trimmed) + " " + dot
-			} else if nv.Node.Archived {
-				rowLine = styleRowArchived.Render(line1Trimmed) + " " + dot
-			} else {
-				rowLine = styleRowNormal.Render(line1Trimmed) + " " + dot
+			var rowLine string
+			switch {
+			case selected:
+				rowLine = styleRowSelected.Render(line1Trimmed+countSuffix) + " " + dot
+			case nv.Node.Archived:
+				rowLine = styleRowArchived.Render(line1Trimmed+countSuffix) + " " + dot
+			default:
+				rowLine = styleRowNormal.Render(line1Trimmed) + styleSubtle.Render(countSuffix) + " " + dot
 			}
 			itemLines = append(itemLines, rowLine)
 
@@ -1591,7 +1686,7 @@ func (m Model) renderDetailPane(paneW, paneH int) string {
 	}
 	if r.Kind == RowGroup {
 		content := styleModalTitle.Render(r.GroupKey) + "\n\n" +
-			styleMuted.Render(fmt.Sprintf("%d worktree(s) in this group.\n\nPress l / → to enter, h / ← to collapse, or Space / Enter to toggle.", r.GroupCount))
+			styleMuted.Render(fmt.Sprintf("%d worktree(s) in this group.\n\nPress → / l to expand, ← / h to collapse, or Space / Enter to toggle.", r.GroupCount))
 		return stylePane.Width(paneW).Height(paneH).Render(content)
 	}
 
@@ -1672,6 +1767,13 @@ func (m Model) renderDetailPane(paneW, paneH int) string {
 		writeKV("Mount", n.MountDir)
 	}
 	writeKV("Tab", n.TabName)
+	if r.HasChildren && r.DescendantCount > 0 {
+		state := "expanded"
+		if r.Collapsed {
+			state = "collapsed"
+		}
+		writeKV("Subthreads", fmt.Sprintf("%d (%s · %s / ←→ toggle)", r.DescendantCount, state, config.PrimaryKey(kb.ToggleGroup)))
+	}
 	if nv.Mounted && nv.SessionCount > 0 {
 		writeKV("Sessions", fmt.Sprintf("%d resumable (%s resume)", nv.SessionCount, config.PrimaryKey(kb.Resume)))
 	}

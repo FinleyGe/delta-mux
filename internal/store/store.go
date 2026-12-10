@@ -329,6 +329,11 @@ func TUIStatePath(dataDir string) string {
 	return filepath.Join(dataDir, "tui.json")
 }
 
+// TUIPrefsPath returns the JSON file storing persistent TUI view preferences (e.g. last group mode).
+func TUIPrefsPath(dataDir string) string {
+	return filepath.Join(dataDir, "tui_prefs.json")
+}
+
 // LogPath returns the daemon log file path.
 func LogPath(dataDir string) string {
 	return filepath.Join(dataDir, "daemon.log")

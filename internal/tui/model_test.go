@@ -3,6 +3,8 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -84,46 +86,60 @@ func sampleNodes() []daemon.NodeView {
 
 func TestBuildTreeRowsGroupingAndHierarchy(t *testing.T) {
 	nodes := sampleNodes()
-	rows := BuildTreeRows(nodes, GroupByTag, map[string]bool{}, "", false)
+	// By default, top-level Tag/Repo groups are expanded while subthread parents are collapsed.
+	rows := BuildTreeRows(nodes, GroupByTag, map[string]bool{}, map[string]bool{}, "", false)
 
-	// Expect groups: Feat (2: root1 + child1), Perf (1), Untagged (1) -> 3 headers + 4 nodes = 7 rows.
-	if len(rows) != 7 {
-		t.Fatalf("expected 7 rows, got %d: %+v", len(rows), rows)
+	// Expect groups: Feat (root1 collapsed, DescendantCount=1, GroupCount=2), Perf (1), Untagged (1) -> 3 headers + 3 roots = 6 rows.
+	if len(rows) != 6 {
+		t.Fatalf("expected 6 rows with subthreads collapsed by default, got %d: %+v", len(rows), rows)
 	}
-	if rows[0].Kind != RowGroup || rows[0].GroupKey != "Feat" || rows[0].GroupCount != 2 {
+	if rows[0].Kind != RowGroup || rows[0].GroupKey != "Feat" || rows[0].GroupCount != 2 || rows[0].Collapsed {
 		t.Fatalf("unexpected first group: %+v", rows[0])
 	}
-	if rows[1].View.Node.ID != "wt_root1" || rows[1].Depth != 0 {
-		t.Fatalf("unexpected root1 row: %+v", rows[1])
-	}
-	if rows[2].View.Node.ID != "wt_child1" || rows[2].Depth != 1 || rows[2].TreePrefix != "└─ " {
-		t.Fatalf("unexpected child1 row: %+v", rows[2])
+	if rows[1].View.Node.ID != "wt_root1" || rows[1].Depth != 0 || !rows[1].HasChildren || !rows[1].Collapsed || rows[1].DescendantCount != 1 {
+		t.Fatalf("unexpected collapsed root1 row: %+v", rows[1])
 	}
 	// Untagged must be placed last.
-	if rows[5].Kind != RowGroup || rows[5].GroupKey != "Untagged" {
-		t.Fatalf("expected Untagged group last, got %+v", rows[5])
+	if rows[4].Kind != RowGroup || rows[4].GroupKey != "Untagged" {
+		t.Fatalf("expected Untagged group last, got %+v", rows[4])
 	}
 
-	// Collapsing Feat hides its 2 nodes.
-	collapsedRows := BuildTreeRows(nodes, GroupByTag, map[string]bool{"Feat": true}, "", false)
+	// Expanding wt_root1 reveals wt_child1 -> 7 rows.
+	expandedRows := BuildTreeRows(nodes, GroupByTag, map[string]bool{}, map[string]bool{"wt_root1": true}, "", false)
+	if len(expandedRows) != 7 {
+		t.Fatalf("expected 7 rows with wt_root1 expanded, got %d: %+v", len(expandedRows), expandedRows)
+	}
+	if expandedRows[1].Collapsed || expandedRows[1].DescendantCount != 1 {
+		t.Fatalf("unexpected expanded root1 row: %+v", expandedRows[1])
+	}
+	if expandedRows[2].View.Node.ID != "wt_child1" || expandedRows[2].Depth != 1 || expandedRows[2].TreePrefix != "└─ " {
+		t.Fatalf("unexpected child1 row: %+v", expandedRows[2])
+	}
+
+	// Collapsing Feat hides its nodes.
+	collapsedRows := BuildTreeRows(nodes, GroupByTag, map[string]bool{"Feat": true}, map[string]bool{}, "", false)
 	if len(collapsedRows) != 5 {
 		t.Fatalf("expected 5 rows with Feat collapsed, got %d", len(collapsedRows))
 	}
 
-	// Filtering for child keeps parent + group visible.
-	filtered := BuildTreeRows(nodes, GroupByTag, map[string]bool{"Feat": true}, "pkce", false)
+	// Filtering for child auto-expands both collapsed group and collapsed parent.
+	filtered := BuildTreeRows(nodes, GroupByTag, map[string]bool{"Feat": true}, map[string]bool{}, "pkce", false)
 	if len(filtered) != 3 || filtered[2].View.Node.ID != "wt_child1" {
 		t.Fatalf("expected group + parent + matching child, got %+v", filtered)
 	}
 
-	// Show archived includes wt_archived under wt_root1.
-	withArch := BuildTreeRows(nodes, GroupByTag, map[string]bool{}, "", true)
+	// Show archived includes wt_archived under wt_root1 when expanded (and counts it in DescendantCount when collapsed).
+	withArchCollapsed := BuildTreeRows(nodes, GroupByTag, map[string]bool{}, map[string]bool{}, "", true)
+	if withArchCollapsed[1].DescendantCount != 2 {
+		t.Fatalf("expected DescendantCount=2 with archived shown, got %+v", withArchCollapsed[1])
+	}
+	withArch := BuildTreeRows(nodes, GroupByTag, map[string]bool{}, map[string]bool{"wt_root1": true}, "", true)
 	if len(withArch) != 8 {
-		t.Fatalf("expected 8 rows with archived shown, got %d", len(withArch))
+		t.Fatalf("expected 8 rows with archived shown and expanded, got %d", len(withArch))
 	}
 
 	// Grouping by Repo floats FastGPT (which has active tab + mount) ahead of inactive delta-mux and fastgpt-plugin.
-	byRepo := BuildTreeRows(nodes, GroupByRepo, map[string]bool{}, "", false)
+	byRepo := BuildTreeRows(nodes, GroupByRepo, map[string]bool{}, map[string]bool{"wt_root1": true}, "", false)
 	if len(byRepo) != 7 || byRepo[0].GroupKey != "FastGPT" {
 		t.Fatalf("unexpected repo grouping (expected active FastGPT first): %+v", byRepo)
 	}
@@ -187,7 +203,18 @@ func TestBuildTreeRowsActiveMountedFirst(t *testing.T) {
 		},
 	}
 
-	rows := BuildTreeRows(nodes, GroupByTag, map[string]bool{}, "", false)
+	// Even with subthreads collapsed by default, mounted child's parent floats ahead of idle root.
+	rowsCollapsed := BuildTreeRows(nodes, GroupByTag, map[string]bool{}, map[string]bool{}, "", false)
+	if rowsCollapsed[0].Kind != RowGroup || rowsCollapsed[0].GroupKey != "Untagged" {
+		t.Fatalf("expected active Untagged group first, got %+v", rowsCollapsed[0])
+	}
+	if rowsCollapsed[1].View.Node.ID != "wt_active_tab" ||
+		rowsCollapsed[2].View.Node.ID != "wt_parent_with_mounted_child" ||
+		rowsCollapsed[3].View.Node.ID != "wt_idle_untagged" {
+		t.Fatalf("unexpected collapsed active-first order: %+v", rowsCollapsed)
+	}
+
+	rows := BuildTreeRows(nodes, GroupByTag, map[string]bool{}, map[string]bool{"wt_parent_with_mounted_child": true}, "", false)
 	// Untagged contains active/mounted items so it must float ahead of inactive Feat group.
 	if rows[0].Kind != RowGroup || rows[0].GroupKey != "Untagged" {
 		t.Fatalf("expected active Untagged group first, got %+v", rows[0])
@@ -475,7 +502,7 @@ func TestMultiProjectUIAndModals(t *testing.T) {
 	}
 
 	// Filter by secondary repo name "delta-mux" must match.
-	filtered := BuildTreeRows([]daemon.NodeView{multiNode}, GroupByTag, map[string]bool{}, "delta-mux", false)
+	filtered := BuildTreeRows([]daemon.NodeView{multiNode}, GroupByTag, map[string]bool{}, map[string]bool{}, "delta-mux", false)
 	if len(filtered) != 2 || filtered[1].View.Node.ID != "wt_multi" {
 		t.Fatalf("expected filter by secondary repo to match wt_multi, got %+v", filtered)
 	}
@@ -544,9 +571,9 @@ func TestMultiProjectUIAndModals(t *testing.T) {
 	}
 }
 
-func TestHierarchicalTreeNavigation(t *testing.T) {
+func TestTreeNavigationAndSubthreadFolding(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	// Two groups:
+	// Two groups (both default expanded; subthreads default collapsed):
 	//   Feat:
 	//     root1 ("Plan team keys")
 	//       child1 ("Team keys child 1")
@@ -565,6 +592,8 @@ func TestHierarchicalTreeNavigation(t *testing.T) {
 	}
 
 	m := New(Options{})
+	m.width = 120
+	m.height = 36
 	updated, _ := m.Update(stateLoadedMsg{state: daemon.StateSnapshot{Nodes: nodes}})
 	m = updated.(Model)
 
@@ -583,85 +612,129 @@ func TestHierarchicalTreeNavigation(t *testing.T) {
 		return "node:" + r.View.Node.ID
 	}
 
-	// Initial load lands on first root worktree (root1).
+	// Top-level groups default expanded, subthreads default collapsed; initial load lands on root1.
 	if got := curDesc(); got != "node:root1" {
 		t.Fatalf("initial selection = %s, want node:root1", got)
 	}
+	if len(m.rows) != 5 {
+		t.Fatalf("expected 5 initial rows (2 expanded groups + 3 roots), got %d: %+v", len(m.rows), m.rows)
+	}
+	vInit := ansiEscapeRe.ReplaceAllString(m.View(), "")
+	if !strings.Contains(vInit, "▾ Feat (5)") || !strings.Contains(vInit, "▸ Plan team keys") || !strings.Contains(vInit, "(3)") {
+		t.Fatalf("expected expanded group caret and collapsed subthread caret+count in view:\n%s", vInit)
+	}
 
-	// 'j' / Down moves to sibling root2, skipping child1, grand1, child2!
+	// Linear top-to-bottom navigation with j/Down and k/Up across roots and groups.
 	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	if got := curDesc(); got != "node:root2" {
 		t.Fatalf("after j from root1 = %s, want node:root2", got)
 	}
-	// Another Down stays on root2 (boundary of Feat group's root level).
 	sendKey(tea.KeyMsg{Type: tea.KeyDown})
-	if got := curDesc(); got != "node:root2" {
-		t.Fatalf("after Down at last sibling = %s, want node:root2", got)
+	if got := curDesc(); got != "group:Perf" {
+		t.Fatalf("after Down from root2 = %s, want group:Perf", got)
 	}
-	// 'k' / Up returns to root1.
+	sendKey(tea.KeyMsg{Type: tea.KeyDown})
+	if got := curDesc(); got != "node:perf1" {
+		t.Fatalf("after Down from group:Perf = %s, want node:perf1", got)
+	}
+	// Clamped at bottom.
+	sendKey(tea.KeyMsg{Type: tea.KeyDown})
+	if got := curDesc(); got != "node:perf1" {
+		t.Fatalf("after Down at bottom = %s, want node:perf1", got)
+	}
+	// Linear Up reaches group:Feat at index 0 and clamps.
+	for i := 0; i < 4; i++ {
+		sendKey(tea.KeyMsg{Type: tea.KeyUp})
+	}
+	if got := curDesc(); got != "group:Feat" {
+		t.Fatalf("after Up to top = %s, want group:Feat", got)
+	}
 	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
-	if got := curDesc(); got != "node:root1" {
-		t.Fatalf("after k from root2 = %s, want node:root1", got)
+	if got := curDesc(); got != "group:Feat" {
+		t.Fatalf("after k at top = %s, want group:Feat", got)
 	}
 
-	// 'l' drills into root1's first child (child1).
+	// Move down to root1, then first 'l' expands root1's subthreads (keeping cursor on root1; child1 stays collapsed).
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if got := curDesc(); got != "node:root1" {
+		t.Fatalf("expected node:root1, got %s", got)
+	}
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if got := curDesc(); got != "node:root1" {
+		t.Fatalf("after first l to expand root1 = %s, want node:root1", got)
+	}
+	if !m.expandedNodes["root1"] || m.expandedNodes["child1"] {
+		t.Fatalf("expected only root1 expanded, got %+v", m.expandedNodes)
+	}
+
+	// Second 'l' enters first child (child1), then 'l' expands child1, then 'l' enters grand1.
 	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
 	if got := curDesc(); got != "node:child1" {
-		t.Fatalf("after l from root1 = %s, want node:child1", got)
+		t.Fatalf("after second l from root1 = %s, want node:child1", got)
 	}
-	// 'j' at depth 1 skips grand1 and lands on sibling child2!
-	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
-	if got := curDesc(); got != "node:child2" {
-		t.Fatalf("after j from child1 = %s, want node:child2", got)
-	}
-	// Right arrow on leaf child2 is a no-op.
 	sendKey(tea.KeyMsg{Type: tea.KeyRight})
-	if got := curDesc(); got != "node:child2" {
-		t.Fatalf("after Right on leaf child2 = %s, want node:child2", got)
+	if got := curDesc(); got != "node:child1" || !m.expandedNodes["child1"] {
+		t.Fatalf("after Right to expand child1 = %s, expanded=%v", got, m.expandedNodes["child1"])
 	}
-	// Up returns to child1, then Right arrow drills into grand1 (depth 2).
-	sendKey(tea.KeyMsg{Type: tea.KeyUp})
 	sendKey(tea.KeyMsg{Type: tea.KeyRight})
 	if got := curDesc(); got != "node:grand1" {
-		t.Fatalf("after Right from child1 = %s, want node:grand1", got)
+		t.Fatalf("after Right into grand1 = %s, want node:grand1", got)
 	}
 
-	// 'h' climbs grand1 -> child1 -> root1 -> group:Feat.
+	// Linear Down from grand1 moves top-to-bottom through child2 -> root2 -> group:Perf -> node:perf1!
+	sendKey(tea.KeyMsg{Type: tea.KeyDown})
+	if got := curDesc(); got != "node:child2" {
+		t.Fatalf("after Down from grand1 = %s, want node:child2", got)
+	}
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if got := curDesc(); got != "node:root2" {
+		t.Fatalf("after j from child2 = %s, want node:root2", got)
+	}
+
+	// Up returns to child2, then 'h' jumps to parent root1, then 'h' collapses root1, then 'h' jumps to group:Feat, then 'h' collapses group:Feat.
+	sendKey(tea.KeyMsg{Type: tea.KeyUp})
 	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
-	if got := curDesc(); got != "node:child1" {
-		t.Fatalf("after h from grand1 = %s, want node:child1", got)
+	if got := curDesc(); got != "node:root1" {
+		t.Fatalf("after h from leaf child2 = %s, want node:root1", got)
 	}
 	sendKey(tea.KeyMsg{Type: tea.KeyLeft})
-	if got := curDesc(); got != "node:root1" {
-		t.Fatalf("after Left from child1 = %s, want node:root1", got)
+	if got := curDesc(); got != "node:root1" || m.expandedNodes["root1"] {
+		t.Fatalf("after Left to collapse root1 = %s, expanded=%v", got, m.expandedNodes["root1"])
 	}
 	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
 	if got := curDesc(); got != "group:Feat" {
-		t.Fatalf("after h from root1 = %s, want group:Feat", got)
+		t.Fatalf("after h from collapsed root1 = %s, want group:Feat", got)
 	}
-
-	// At group level, 'j' jumps directly from group:Feat to group:Perf!
-	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
-	if got := curDesc(); got != "group:Perf" {
-		t.Fatalf("after j from group:Feat = %s, want group:Perf", got)
-	}
-	// 'k' returns to group:Feat; 'h' collapses group:Feat while keeping cursor on group:Feat.
-	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
 	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
-	if got := curDesc(); got != "group:Feat" {
-		t.Fatalf("after h to collapse group:Feat = %s, want group:Feat", got)
-	}
-	if !m.collapsed["Feat"] {
-		t.Fatal("expected Feat group to be collapsed after h on expanded group")
+	if got := curDesc(); got != "group:Feat" || !m.collapsed["Feat"] {
+		t.Fatalf("after h to collapse group:Feat = %s, collapsed=%v", got, m.collapsed["Feat"])
 	}
 
-	// 'l' on collapsed group:Feat expands it and enters its first child (root1).
-	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	// Space toggles collapsed group open and toggles subthread node open/closed.
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
 	if m.collapsed["Feat"] {
-		t.Fatal("expected Feat group to expand on l")
+		t.Fatal("expected Space to expand group:Feat")
 	}
-	if got := curDesc(); got != "node:root1" {
-		t.Fatalf("after l on collapsed group:Feat = %s, want node:root1", got)
+	sendKey(tea.KeyMsg{Type: tea.KeyDown})
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
+	if !m.expandedNodes["root1"] {
+		t.Fatal("expected Space to expand root1 subthreads")
+	}
+	sendKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
+	if m.expandedNodes["root1"] {
+		t.Fatal("expected second Space to collapse root1 subthreads")
+	}
+
+	// Explicit selection of a deeply nested node (e.g. after fork) auto-expands collapsed ancestors & group.
+	m.collapsed["Feat"] = true
+	delete(m.expandedNodes, "root1")
+	delete(m.expandedNodes, "child1")
+	m.rebuildRows("grand1")
+	if got := curDesc(); got != "node:grand1" {
+		t.Fatalf("after rebuildRows(grand1) = %s, want node:grand1", got)
+	}
+	if m.collapsed["Feat"] || !m.expandedNodes["root1"] || !m.expandedNodes["child1"] {
+		t.Fatalf("expected rebuildRows(grand1) to expand Feat, root1, child1; collapsed=%v expanded=%v", m.collapsed, m.expandedNodes)
 	}
 }
 
@@ -852,5 +925,62 @@ func TestResumeModalAndSmartEnterAndSettings(t *testing.T) {
 	}
 	if sv := sm.view(); !strings.Contains(sv, "Resume Command") || !strings.Contains(sv, "Resume Policy") {
 		t.Fatalf("expected Resume Command & Resume Policy in settings view:\n%s", sv)
+	}
+}
+
+func TestGroupModePersistence(t *testing.T) {
+	dir := t.TempDir()
+
+	// Fresh TUI defaults to GroupByTag.
+	m1 := New(Options{DataDir: dir})
+	if m1.groupMode != GroupByTag {
+		t.Fatalf("expected initial GroupByTag, got %v", m1.groupMode)
+	}
+	updated, _ := m1.Update(stateLoadedMsg{state: daemon.StateSnapshot{Nodes: sampleNodes()}})
+	m1 = updated.(Model)
+
+	// Toggle to Repo with 'g' and verify tui_prefs.json is written.
+	updated, _ = m1.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	m1 = updated.(Model)
+	if m1.groupMode != GroupByRepo {
+		t.Fatalf("expected GroupByRepo after 'g', got %v", m1.groupMode)
+	}
+	prefsRaw, err := os.ReadFile(store.TUIPrefsPath(dir))
+	if err != nil {
+		t.Fatalf("expected tui_prefs.json to exist: %v", err)
+	}
+	if !strings.Contains(string(prefsRaw), `"repo"`) {
+		t.Fatalf("expected repo in tui_prefs.json, got %s", string(prefsRaw))
+	}
+
+	// Reopening TUI restores GroupByRepo.
+	m2 := New(Options{DataDir: dir})
+	if m2.groupMode != GroupByRepo {
+		t.Fatalf("expected reopened TUI to restore GroupByRepo, got %v", m2.groupMode)
+	}
+	updated, _ = m2.Update(stateLoadedMsg{state: daemon.StateSnapshot{Nodes: sampleNodes()}})
+	m2 = updated.(Model)
+	if len(m2.rows) == 0 || m2.rows[0].GroupKey != "FastGPT" {
+		t.Fatalf("expected Repo grouping on reopen (FastGPT first), got %+v", m2.rows)
+	}
+
+	// Toggling back to Tag persists GroupByTag across reopen.
+	updated, _ = m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	m2 = updated.(Model)
+	if m2.groupMode != GroupByTag {
+		t.Fatalf("expected GroupByTag after second 'g', got %v", m2.groupMode)
+	}
+	m3 := New(Options{DataDir: dir})
+	if m3.groupMode != GroupByTag {
+		t.Fatalf("expected reopened TUI to restore GroupByTag, got %v", m3.groupMode)
+	}
+
+	// Corrupt tui_prefs.json gracefully falls back to GroupByTag.
+	if err := os.WriteFile(filepath.Join(dir, "tui_prefs.json"), []byte("{corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m4 := New(Options{DataDir: dir})
+	if m4.groupMode != GroupByTag {
+		t.Fatalf("expected fallback to GroupByTag on corrupt prefs, got %v", m4.groupMode)
 	}
 }

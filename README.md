@@ -68,8 +68,9 @@ delta-mux
 
 | Key | Action |
 | --- | --- |
-| `j` / `k` / `↑` / `↓` | Move up / down within the current hierarchy level (groups, root worktrees, or child worktrees) |
-| `h` / `l` / `←` / `→` | Go up to parent level (or collapse group) / expand & enter child level |
+| `j` / `k` / `↑` / `↓` | Move up / down through visible rows |
+| `h` / `l` / `←` / `→` | Collapse or jump to parent / expand group or subthreads (or enter child) |
+| `Space` | Collapse / expand selected group or subthread parent |
 | `Enter` | Focus/open the selected worktree's Zellij tab (prompts to resume if closed & sessions exist) |
 | `R` | Resume a previous agent session in this mounted worktree (opens a new pane if tab is already open) |
 | `n` | Create a new root worktree (supports selecting multiple repositories) |
@@ -82,7 +83,7 @@ delta-mux
 | `p` | Switch startup preset for the selected worktree |
 | `o` | Open worktree thread in Delta Desktop |
 | `t` | Edit worktree tag/group |
-| `g` | Toggle grouping (`Tag` ↔ `Repo`) |
+| `g` | Toggle grouping (`Tag` ↔ `Repo`, remembered across sessions) |
 | `/` | Filter worktrees |
 | `H` | Toggle showing archived worktrees |
 | `r` | Sync & refresh status |
