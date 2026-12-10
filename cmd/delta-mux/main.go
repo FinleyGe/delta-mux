@@ -173,14 +173,23 @@ func cmdUp(args []string) error {
 	}
 
 	drv := mux.NewZellijDriver("", cfg.ZellijSession, store.LauncherDir(config.DataDir()))
-	attachCmd, err := drv.AttachCommand()
+	toggleKey := cfg.EffectiveToggleTUIKey()
+	attachCmd, err := drv.AttachCommandWithOptions(mux.AttachOptions{
+		ToggleTUIKey:      toggleKey,
+		DeltaMuxBin:       selfExecutable(),
+		RuntimeConfigPath: store.ZellijRuntimeConfigPath(config.DataDir()),
+	})
 	if err != nil {
 		return err
 	}
 	attachCmd.Stdin = os.Stdin
 	attachCmd.Stdout = os.Stdout
 	attachCmd.Stderr = os.Stderr
-	fmt.Fprintf(os.Stderr, "Attaching Zellij session %q (run `delta-mux` in any pane to open the TUI; run `delta-mux doctor` for optional Zellij locked-mode tips)...\n", cfg.ZellijSession)
+	if toggleKey != "" {
+		fmt.Fprintf(os.Stderr, "Attaching Zellij session %q (press %s to toggle floating TUI, or run `delta-mux` in any pane)...\n", cfg.ZellijSession, toggleKey)
+	} else {
+		fmt.Fprintf(os.Stderr, "Attaching Zellij session %q (run `delta-mux` in any pane to open the TUI; run `delta-mux doctor` for optional Zellij locked-mode tips)...\n", cfg.ZellijSession)
+	}
 	return attachCmd.Run()
 }
 
@@ -697,7 +706,12 @@ func cmdConfig(args []string) error {
 		fmt.Printf("default_preset : %s\n", cfg.DefaultPreset)
 		fmt.Printf("resume_policy  : %s\n", cfg.EffectiveResumePolicy())
 		fmt.Printf("theme          : %s\n", theme)
-		fmt.Printf("zellij_session : %s\n\n", cfg.ZellijSession)
+		fmt.Printf("zellij_session : %s\n", cfg.ZellijSession)
+		if tk := cfg.EffectiveToggleTUIKey(); tk != "" {
+			fmt.Printf("toggle_tui_key : %s (auto-injected into Zellij on startup)\n\n", tk)
+		} else {
+			fmt.Printf("toggle_tui_key : (disabled)\n\n")
+		}
 		fmt.Println("Presets (startup shell commands):")
 		for _, name := range cfg.PresetNames() {
 			p := cfg.Presets[name]
@@ -751,7 +765,7 @@ func cmdConfig(args []string) error {
 		} {
 			fmt.Printf("  %-15s %s\n", row.name, config.FormatKeys(row.keys))
 		}
-		fmt.Println("\nZellij: uses your native Zellij config without overriding keybindings (run `delta-mux doctor` for optional locked-mode snippet).")
+		fmt.Println("\nZellij: preserves your native Zellij config & keybindings; auto-injects toggle_tui_key via runtime overlay on startup (set toggle_tui_key = \"\" to disable).")
 		return nil
 	}
 	if args[0] == "edit" {
@@ -871,15 +885,26 @@ func cmdDoctor(args []string) error {
 		check("mount daemon", true, fmt.Sprintf("pid=%d api=v%d active_mounts=%d sock=%s", hr.PID, hr.APIVersion, hr.Mounts, store.SocketPath(config.DataDir())))
 	}
 
-	// 5. Optional Zellij locked-mode hint (delta-mux never injects or modifies Zellij keybindings)
-	if zCfgPath, locked := mux.DetectZellijLockedMode(); locked {
-		fmt.Printf("  ✓ %-16s default_mode \"locked\" detected (%s)\n", "zellij mode", zCfgPath)
+	// 5. Floating TUI hotkey status + optional Zellij locked-mode hint
+	nativeCfgPath, nativeCfgContent, nativeFound := mux.FindNativeZellijConfig()
+	toggleKey := cfg.EffectiveToggleTUIKey()
+	switch {
+	case nativeFound && mux.HasDeltaMuxKeybind(nativeCfgContent):
+		fmt.Printf("  ✓ %-16s custom binding detected in %s (auto-injection skipped)\n", "floating hotkey", nativeCfgPath)
+	case toggleKey != "":
+		fmt.Printf("  ✓ %-16s %s (auto-injected via runtime overlay on startup; native Zellij keybinds untouched)\n", "floating hotkey", toggleKey)
+	default:
+		fmt.Printf("  i %-16s auto-injection disabled (toggle_tui_key = \"\")\n", "floating hotkey")
+	}
+
+	if nativeFound && mux.HasLockedDefaultMode(nativeCfgContent) {
+		fmt.Printf("  ✓ %-16s default_mode \"locked\" detected (%s)\n", "zellij mode", nativeCfgPath)
 	} else {
 		targetHint := "~/.config/zellij/config.kdl"
-		if zCfgPath != "" {
-			targetHint = zCfgPath
+		if nativeCfgPath != "" {
+			targetHint = nativeCfgPath
 		}
-		fmt.Printf("  i %-16s delta-mux does not modify your Zellij keybindings.\n", "zellij tip")
+		fmt.Printf("  i %-16s delta-mux preserves all native Zellij keybindings.\n", "zellij tip")
 		fmt.Printf("    %-16s To avoid Ctrl+p/o/b/t conflicts with coding agents, consider adding `default_mode \"locked\"`\n", "")
 		fmt.Printf("    %-16s to %s (press Ctrl+g anytime to toggle locked/normal mode):\n\n", "", targetHint)
 		for _, line := range strings.Split(strings.TrimRight(mux.RecommendedZellijLockedConfig(), "\n"), "\n") {

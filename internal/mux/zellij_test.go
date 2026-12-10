@@ -522,3 +522,243 @@ esac
 		t.Fatalf("expected fallback retry without --tab-id:\n%s", logStr)
 	}
 }
+
+func TestMergeToggleTUIKeybind(t *testing.T) {
+	// 1. Empty native config appends keybinds { shared { ... } } without clear-defaults.
+	merged, injected, err := MergeToggleTUIKeybind("", `Ctrl \`, "/usr/local/bin/delta-mux")
+	if err != nil || !injected {
+		t.Fatalf("empty config merge = (%v, %v), want (true, nil)", injected, err)
+	}
+	if strings.Contains(merged, "clear-defaults") {
+		t.Fatalf("merged config must not add clear-defaults:\n%s", merged)
+	}
+	if !strings.Contains(merged, `bind "Ctrl \\"`) || !strings.Contains(merged, `Run "/usr/local/bin/delta-mux" "tui" "--close-on-select"`) {
+		t.Fatalf("merged config missing hotkey binding:\n%s", merged)
+	}
+
+	// 2. Commented-out keybinds in default Zellij config appends a new active keybinds block.
+	commented := `// default_mode "locked"
+// keybinds {
+//     normal {
+//         bind "Alt y" { NewTab; }
+//     }
+// }
+theme "catppuccin-mocha"
+`
+	merged2, injected2, err := MergeToggleTUIKeybind(commented, `Ctrl \`, "delta-mux")
+	if err != nil || !injected2 {
+		t.Fatalf("commented config merge = (%v, %v)", injected2, err)
+	}
+	if strings.Count(merged2, "\nkeybinds {") != 1 {
+		t.Fatalf("expected 1 active keybinds block appended:\n%s", merged2)
+	}
+
+	// 3. Existing active keybinds block inserts shared inside it (only 1 top-level keybinds block).
+	existing := `keybinds {
+    normal {
+        bind "Alt y" { NewTab; }
+    }
+}
+`
+	merged3, injected3, err := MergeToggleTUIKeybind(existing, `Ctrl \`, "delta-mux")
+	if err != nil || !injected3 {
+		t.Fatalf("existing keybinds merge = (%v, %v)", injected3, err)
+	}
+	if strings.Count(merged3, "keybinds") != 1 {
+		t.Fatalf("expected single top-level keybinds block, got:\n%s", merged3)
+	}
+	if !strings.Contains(merged3, `bind "Alt y" { NewTab; }`) || !strings.Contains(merged3, `bind "Ctrl \\"`) {
+		t.Fatalf("expected both existing and injected bindings:\n%s", merged3)
+	}
+
+	// 4. Existing preset="unlock-first" and clear-defaults=true preserve header and inject inside.
+	for _, hdr := range []string{`keybinds preset="unlock-first" {`, `keybinds clear-defaults=true {`} {
+		src := hdr + "\n    normal {\n        bind \"Ctrl g\" { SwitchToMode \"locked\"; }\n    }\n}\n"
+		out, inj, err := MergeToggleTUIKeybind(src, `Ctrl \`, "delta-mux")
+		if err != nil || !inj {
+			t.Fatalf("%s merge = (%v, %v)", hdr, inj, err)
+		}
+		if !strings.Contains(out, hdr) || strings.Count(out, "keybinds") != 1 || !strings.Contains(out, `bind "Ctrl \\"`) {
+			t.Fatalf("%s unexpected merged output:\n%s", hdr, out)
+		}
+	}
+
+	// 5. Slashdash /- keybinds, block comments /* keybinds */, and braces inside strings are handled accurately.
+	tricky := `/* keybinds { normal { bind "x" { Quit; } } } */
+/- keybinds {
+    normal {
+        bind "x" { Quit; }
+    }
+}
+keybinds {
+    normal {
+        bind "{" { NewPane; }
+    }
+}
+`
+	merged5, injected5, err := MergeToggleTUIKeybind(tricky, `Ctrl \`, "delta-mux")
+	if err != nil || !injected5 {
+		t.Fatalf("tricky config merge = (%v, %v)", injected5, err)
+	}
+	// Must have injected inside the real keybinds block, right before its closing '}', not into the slashdashed one.
+	idxReal := strings.Index(merged5, `bind "{"`)
+	idxInjected := strings.Index(merged5, `bind "Ctrl \\"`)
+	if idxReal < 0 || idxInjected < idxReal {
+		t.Fatalf("injected into wrong block (idxReal=%d idxInjected=%d):\n%s", idxReal, idxInjected, merged5)
+	}
+
+	// 6. Active delta-mux binding in keybinds skips injection; commented delta-mux still injects.
+	alreadyBound := `keybinds {
+    shared {
+        bind "Alt w" { Run "delta-mux" "tui" "--close-on-select"; }
+    }
+}
+`
+	outAlready, injAlready, err := MergeToggleTUIKeybind(alreadyBound, `Ctrl \`, "delta-mux")
+	if err != nil || injAlready || outAlready != alreadyBound {
+		t.Fatalf("expected existing delta-mux binding to skip injection: inj=%v err=%v", injAlready, err)
+	}
+
+	commentedDM := `// Run "delta-mux" "tui"
+keybinds {
+    // Run "delta-mux" "tui"
+    normal {
+        bind "Alt y" { NewTab; }
+    }
+}
+`
+	outCommentedDM, injCommentedDM, err := MergeToggleTUIKeybind(commentedDM, `Ctrl \`, "delta-mux")
+	if err != nil || !injCommentedDM || !strings.Contains(outCommentedDM, `bind "Ctrl \\"`) {
+		t.Fatalf("commented delta-mux should still inject: inj=%v err=%v\n%s", injCommentedDM, err, outCommentedDM)
+	}
+
+	// 7. Empty key skips; newline in key returns error.
+	if outEmpty, injEmpty, err := MergeToggleTUIKeybind(existing, "   ", "delta-mux"); err != nil || injEmpty || outEmpty != existing {
+		t.Fatalf("empty key should skip injection: inj=%v err=%v", injEmpty, err)
+	}
+	if _, _, err := MergeToggleTUIKeybind(existing, "Ctrl a\nb", "delta-mux"); err == nil {
+		t.Fatal("expected error for newline in key")
+	}
+}
+
+func TestMergedRuntimeZellijConfigValidatesWithRealZellij(t *testing.T) {
+	bin, err := FindZellij()
+	if err != nil {
+		t.Skip("zellij not installed")
+	}
+	cases := []struct {
+		name string
+		src  string
+		dm   string
+	}{
+		{name: "empty", src: "", dm: "delta-mux"},
+		{
+			name: "existing normal keybinds",
+			src:  "theme \"default\"\nkeybinds {\n    normal {\n        bind \"Alt y\" { NewTab; }\n    }\n}\n",
+			dm:   "/usr/local/bin/delta-mux",
+		},
+		{
+			name: "unlock-first preset",
+			src:  "keybinds preset=\"unlock-first\" {\n    normal {\n        bind \"Alt y\" { NewTab; }\n    }\n}\n",
+			dm:   "delta-mux",
+		},
+		{
+			name: "clear-defaults",
+			src:  "keybinds clear-defaults=true {\n    normal {\n        bind \"Ctrl g\" { SwitchToMode \"locked\"; }\n    }\n}\n",
+			dm:   "delta-mux",
+		},
+		{
+			name: "path with spaces",
+			src:  "",
+			dm:   "/Users/Test User/Library/Application Support/delta-mux/delta-mux",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			merged, injected, err := MergeToggleTUIKeybind(tc.src, `Ctrl \`, tc.dm)
+			if err != nil || !injected {
+				t.Fatalf("MergeToggleTUIKeybind failed: injected=%v err=%v", injected, err)
+			}
+			cfgPath := filepath.Join(t.TempDir(), "runtime.kdl")
+			if err := os.WriteFile(cfgPath, []byte(merged), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(bin, "--config", cfgPath, "setup", "--check")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("real zellij rejected merged config:\n%s\nerr=%v\nout=%s", merged, err, string(out))
+			}
+		})
+	}
+}
+
+func TestAttachCommandWithOptionsRuntimeOverlay(t *testing.T) {
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "zellij")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nativePath := filepath.Join(dir, "native-config.kdl")
+	nativeOrig := "default_mode \"locked\"\n"
+	if err := os.WriteFile(nativePath, []byte(nativeOrig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZELLIJ_CONFIG_FILE", nativePath)
+
+	runtimePath := filepath.Join(dir, "data", "zellij.runtime.kdl")
+	drv := NewZellijDriver(fakeBin, "delta-mux", filepath.Join(dir, "launchers"))
+
+	// 1. Injects --config <runtimePath> and leaves native config.kdl untouched.
+	cmd, err := drv.AttachCommandWithOptions(AttachOptions{
+		ToggleTUIKey:      `Ctrl \`,
+		DeltaMuxBin:       "/usr/local/bin/delta-mux",
+		RuntimeConfigPath: runtimePath,
+	})
+	if err != nil {
+		t.Fatalf("AttachCommandWithOptions failed: %v", err)
+	}
+	gotArgs := strings.Join(cmd.Args, " ")
+	wantSuffix := "--config " + runtimePath + " attach -c delta-mux"
+	if !strings.HasSuffix(gotArgs, wantSuffix) {
+		t.Fatalf("unexpected AttachCommandWithOptions args:\ngot:  %s\nwant suffix: %s", gotArgs, wantSuffix)
+	}
+	nativeAfter, err := os.ReadFile(nativePath)
+	if err != nil || string(nativeAfter) != nativeOrig {
+		t.Fatalf("native config.kdl must remain unmodified, got %q (err=%v)", string(nativeAfter), err)
+	}
+	runtimeRaw, err := os.ReadFile(runtimePath)
+	if err != nil {
+		t.Fatalf("expected runtime config written at %s: %v", runtimePath, err)
+	}
+	if !strings.Contains(string(runtimeRaw), `default_mode "locked"`) || !strings.Contains(string(runtimeRaw), `bind "Ctrl \\"`) {
+		t.Fatalf("unexpected runtime config contents:\n%s", string(runtimeRaw))
+	}
+
+	// 2. Disabled ToggleTUIKey does not inject --config.
+	cmdDisabled, err := drv.AttachCommandWithOptions(AttachOptions{
+		ToggleTUIKey:      "",
+		DeltaMuxBin:       "/usr/local/bin/delta-mux",
+		RuntimeConfigPath: runtimePath,
+	})
+	if err != nil {
+		t.Fatalf("AttachCommandWithOptions disabled failed: %v", err)
+	}
+	if strings.Contains(strings.Join(cmdDisabled.Args, " "), "--config") {
+		t.Fatalf("disabled ToggleTUIKey must not inject --config, got: %v", cmdDisabled.Args)
+	}
+
+	// 3. Native config with existing delta-mux binding skips --config.
+	if err := os.WriteFile(nativePath, []byte("keybinds {\n    shared {\n        bind \"Alt w\" { Run \"delta-mux\" \"tui\"; }\n    }\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmdExisting, err := drv.AttachCommandWithOptions(AttachOptions{
+		ToggleTUIKey:      `Ctrl \`,
+		DeltaMuxBin:       "/usr/local/bin/delta-mux",
+		RuntimeConfigPath: runtimePath,
+	})
+	if err != nil {
+		t.Fatalf("AttachCommandWithOptions existing failed: %v", err)
+	}
+	if strings.Contains(strings.Join(cmdExisting.Args, " "), "--config") {
+		t.Fatalf("native delta-mux binding must skip --config, got: %v", cmdExisting.Args)
+	}
+}

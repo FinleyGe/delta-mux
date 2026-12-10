@@ -344,6 +344,12 @@ func LauncherDir(dataDir string) string {
 	return filepath.Join(dataDir, "launchers")
 }
 
+// ZellijRuntimeConfigPath returns the runtime-merged Zellij config file path
+// generated on startup when delta-mux injects the floating TUI toggle hotkey.
+func ZellijRuntimeConfigPath(dataDir string) string {
+	return filepath.Join(dataDir, "zellij.runtime.kdl")
+}
+
 // ShimDir returns the directory storing tab-local wrapper shims (e.g. agy, claude).
 func ShimDir(dataDir string) string {
 	return filepath.Join(dataDir, "shims")

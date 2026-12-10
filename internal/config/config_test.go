@@ -279,3 +279,91 @@ resume_command = "myagent --continue-id $WT_SESSION_ID"
 		t.Fatal("expected error saving invalid resume_policy")
 	}
 }
+
+func TestToggleTUIKeyDefaultsAndDisableRoundTrip(t *testing.T) {
+	// 1. Default value is Ctrl \.
+	def := DefaultConfig()
+	if def.ToggleTUIKey != `Ctrl \` || def.EffectiveToggleTUIKey() != `Ctrl \` {
+		t.Fatalf("expected default ToggleTUIKey=%q, got %q", `Ctrl \`, def.ToggleTUIKey)
+	}
+
+	// DefaultTOML parses cleanly and preserves Ctrl \.
+	defPath := filepath.Join(t.TempDir(), "default.toml")
+	if err := WriteDefault(defPath, true); err != nil {
+		t.Fatalf("WriteDefault failed: %v", err)
+	}
+	loadedDef, err := LoadFrom(defPath)
+	if err != nil {
+		t.Fatalf("LoadFrom default.toml failed: %v", err)
+	}
+	if loadedDef.EffectiveToggleTUIKey() != `Ctrl \` {
+		t.Fatalf("DefaultTOML toggle_tui_key = %q, want %q", loadedDef.EffectiveToggleTUIKey(), `Ctrl \`)
+	}
+
+	// 2. Legacy config.toml without toggle_tui_key inherits default.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.toml")
+	if err := os.WriteFile(legacyPath, []byte("default_preset = \"agy\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacyCfg, err := LoadFrom(legacyPath)
+	if err != nil {
+		t.Fatalf("LoadFrom legacy failed: %v", err)
+	}
+	if legacyCfg.EffectiveToggleTUIKey() != `Ctrl \` {
+		t.Fatalf("legacy config should inherit default toggle_tui_key, got %q", legacyCfg.EffectiveToggleTUIKey())
+	}
+
+	// 3. Explicit toggle_tui_key = "" disables auto-injection and survives SaveTo + LoadFrom round-trip.
+	disabledPath := filepath.Join(t.TempDir(), "disabled.toml")
+	if err := os.WriteFile(disabledPath, []byte("toggle_tui_key = \"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	disabledCfg, err := LoadFrom(disabledPath)
+	if err != nil {
+		t.Fatalf("LoadFrom disabled failed: %v", err)
+	}
+	if disabledCfg.EffectiveToggleTUIKey() != "" {
+		t.Fatalf("expected disabled toggle_tui_key == \"\", got %q", disabledCfg.EffectiveToggleTUIKey())
+	}
+	if err := SaveTo(disabledPath, disabledCfg); err != nil {
+		t.Fatalf("SaveTo disabled failed: %v", err)
+	}
+	reloadedDisabled, err := LoadFrom(disabledPath)
+	if err != nil {
+		t.Fatalf("reload disabled failed: %v", err)
+	}
+	if reloadedDisabled.EffectiveToggleTUIKey() != "" {
+		t.Fatalf("disabled toggle_tui_key must survive SaveTo round-trip, got %q", reloadedDisabled.EffectiveToggleTUIKey())
+	}
+
+	// 4. "off", "none", "disabled" resolve to "".
+	for _, alias := range []string{"off", "NONE", " Disabled "} {
+		c := DefaultConfig()
+		c.ToggleTUIKey = alias
+		if c.EffectiveToggleTUIKey() != "" {
+			t.Fatalf("expected alias %q to resolve to empty, got %q", alias, c.EffectiveToggleTUIKey())
+		}
+	}
+
+	// 5. Custom key round-trips cleanly.
+	customPath := filepath.Join(t.TempDir(), "custom.toml")
+	customCfg := DefaultConfig()
+	customCfg.ToggleTUIKey = "Ctrl Space"
+	if err := SaveTo(customPath, customCfg); err != nil {
+		t.Fatalf("SaveTo custom failed: %v", err)
+	}
+	reloadedCustom, err := LoadFrom(customPath)
+	if err != nil {
+		t.Fatalf("LoadFrom custom failed: %v", err)
+	}
+	if reloadedCustom.EffectiveToggleTUIKey() != "Ctrl Space" {
+		t.Fatalf("expected custom toggle_tui_key %q, got %q", "Ctrl Space", reloadedCustom.EffectiveToggleTUIKey())
+	}
+
+	// 6. Invalid key containing newline is rejected.
+	bad := DefaultConfig()
+	bad.ToggleTUIKey = "Ctrl a\nbind"
+	if err := SaveTo(customPath, bad); err == nil {
+		t.Fatal("expected error saving toggle_tui_key with newline")
+	}
+}

@@ -239,10 +239,14 @@ func PrimaryKey(keys []string) string {
 	return ""
 }
 
+// DefaultToggleTUIKey is the default Zellij hotkey injected via runtime overlay to toggle the floating TUI.
+const DefaultToggleTUIKey = `Ctrl \`
+
 // Config is the root configuration loaded from ~/.config/delta-mux/config.toml.
 type Config struct {
 	Mux               string                  `toml:"mux" json:"mux"`
 	ZellijSession     string                  `toml:"zellij_session" json:"zellij_session"`
+	ToggleTUIKey      string                  `toml:"toggle_tui_key" json:"toggle_tui_key"`
 	DefaultPreset     string                  `toml:"default_preset" json:"default_preset"`
 	DefaultVisibility string                  `toml:"default_visibility" json:"default_visibility"`
 	Organization      string                  `toml:"organization,omitempty" json:"organization,omitempty"`
@@ -251,6 +255,18 @@ type Config struct {
 	Repos             []RepoConfig            `toml:"repos" json:"repos"`
 	Presets           map[string]PresetConfig `toml:"presets" json:"presets"`
 	Keybindings       KeybindingsConfig       `toml:"keybindings" json:"keybindings"`
+}
+
+// EffectiveToggleTUIKey returns the normalized Zellij floating TUI hotkey,
+// or "" when auto-injection is disabled (empty, "none", "off", or "disabled").
+func (c Config) EffectiveToggleTUIKey() string {
+	k := strings.TrimSpace(c.ToggleTUIKey)
+	switch strings.ToLower(k) {
+	case "", "none", "off", "disabled":
+		return ""
+	default:
+		return k
+	}
 }
 
 // EffectiveResumePolicy returns the normalized resume policy ("ask", "last", or "new").
@@ -306,6 +322,7 @@ func DefaultConfig() Config {
 	return Config{
 		Mux:               "zellij",
 		ZellijSession:     "delta-mux",
+		ToggleTUIKey:      DefaultToggleTUIKey,
 		DefaultPreset:     "agy",
 		DefaultVisibility: "private",
 		ResumePolicy:      "ask",
@@ -356,7 +373,8 @@ func LoadFrom(path string) (Config, error) {
 	}
 
 	var fileCfg Config
-	if _, err := toml.Decode(string(data), &fileCfg); err != nil {
+	md, err := toml.Decode(string(data), &fileCfg)
+	if err != nil {
 		return cfg, fmt.Errorf("parse config %s: %w", path, err)
 	}
 
@@ -365,6 +383,9 @@ func LoadFrom(path string) (Config, error) {
 	}
 	if strings.TrimSpace(fileCfg.ZellijSession) != "" {
 		cfg.ZellijSession = strings.TrimSpace(fileCfg.ZellijSession)
+	}
+	if md.IsDefined("toggle_tui_key") {
+		cfg.ToggleTUIKey = strings.TrimSpace(fileCfg.ToggleTUIKey)
 	}
 	if strings.TrimSpace(fileCfg.DefaultPreset) != "" {
 		cfg.DefaultPreset = strings.TrimSpace(fileCfg.DefaultPreset)
@@ -525,6 +546,7 @@ func DefaultTOML() string {
 	return `# delta-mux configuration
 mux = "zellij"
 zellij_session = "delta-mux"
+toggle_tui_key = "Ctrl \\" # Zellij floating TUI hotkey (set "" to disable auto-injection)
 default_preset = "agy"
 default_visibility = "private"
 resume_policy = "ask" # "ask" | "last" | "new"
@@ -619,6 +641,14 @@ func SaveTo(path string, cfg Config) error {
 	cfg.ZellijSession = strings.TrimSpace(cfg.ZellijSession)
 	if cfg.ZellijSession == "" {
 		cfg.ZellijSession = "delta-mux"
+	}
+	cfg.ToggleTUIKey = strings.TrimSpace(cfg.ToggleTUIKey)
+	if strings.ContainsAny(cfg.ToggleTUIKey, "\r\n") {
+		return fmt.Errorf("invalid toggle_tui_key: must not contain newlines")
+	}
+	switch strings.ToLower(cfg.ToggleTUIKey) {
+	case "none", "off", "disabled":
+		cfg.ToggleTUIKey = ""
 	}
 	cfg.DefaultVisibility = strings.TrimSpace(cfg.DefaultVisibility)
 	if cfg.DefaultVisibility == "" {

@@ -87,28 +87,13 @@ func (z *ZellijDriver) Version(ctx context.Context) (string, error) {
 }
 
 // RecommendedZellijLockedConfig returns an optional Zellij config snippet enabling
-// locked mode by default and binding a floating delta-mux TUI toggle without
-// clearing the user's existing Zellij keybindings.
+// locked mode by default without clearing the user's existing Zellij keybindings.
+// The floating delta-mux TUI hotkey itself is auto-injected via `toggle_tui_key` in config.toml.
 func RecommendedZellijLockedConfig() string {
 	return `// Avoid Ctrl+p/o/b/t shortcut conflicts with coding agents (agy / claude / codex).
 // Press Ctrl+g (Zellij default) to toggle between locked and normal mode.
+// Note: delta-mux automatically injects the floating TUI hotkey (default: Ctrl \) on startup.
 default_mode "locked"
-
-// Optional: bind a hotkey to toggle the floating delta-mux TUI from any pane.
-keybinds {
-    shared {
-        bind "Ctrl \\" {
-            Run "delta-mux" "tui" "--close-on-select" {
-                floating true
-                close_on_exit true
-                x "6%"
-                y "6%"
-                width "88%"
-                height "88%"
-            }
-        }
-    }
-}
 `
 }
 
@@ -127,9 +112,9 @@ func HasLockedDefaultMode(content string) bool {
 	return false
 }
 
-// DetectZellijLockedMode inspects the user's native Zellij config file (if present)
-// and reports its path and whether `default_mode "locked"` is enabled.
-func DetectZellijLockedMode() (configPath string, locked bool) {
+// FindNativeZellijConfig locates the user's native Zellij config.kdl (read-only)
+// using Zellij's standard precedence rules.
+func FindNativeZellijConfig() (configPath string, content string, found bool) {
 	var candidates []string
 	if p := strings.TrimSpace(os.Getenv("ZELLIJ_CONFIG_FILE")); p != "" {
 		candidates = append(candidates, p)
@@ -149,21 +134,452 @@ func DetectZellijLockedMode() (configPath string, locked bool) {
 	for _, p := range candidates {
 		raw, err := os.ReadFile(p)
 		if err == nil {
-			return p, HasLockedDefaultMode(string(raw))
+			return p, string(raw), true
 		}
 	}
-	return "", false
+	return "", "", false
+}
+
+// DetectZellijLockedMode inspects the user's native Zellij config file (if present)
+// and reports its path and whether `default_mode "locked"` is enabled.
+func DetectZellijLockedMode() (configPath string, locked bool) {
+	p, raw, ok := FindNativeZellijConfig()
+	if !ok {
+		return "", false
+	}
+	return p, HasLockedDefaultMode(raw)
+}
+
+// AttachOptions configures runtime Zellij session attachment and optional non-invasive
+// floating TUI hotkey injection.
+type AttachOptions struct {
+	ToggleTUIKey      string
+	DeltaMuxBin       string
+	RuntimeConfigPath string
 }
 
 // AttachCommand builds the interactive command to attach or create the Zellij session
 // using the user's native Zellij configuration.
 func (z *ZellijDriver) AttachCommand() (*exec.Cmd, error) {
+	return z.AttachCommandWithOptions(AttachOptions{})
+}
+
+// AttachCommandWithOptions builds the interactive command to attach or create the Zellij
+// session, optionally generating a runtime overlay config that injects the floating TUI
+// toggle hotkey without modifying the user's native config.kdl.
+func (z *ZellijDriver) AttachCommandWithOptions(opts AttachOptions) (*exec.Cmd, error) {
 	if err := z.Available(); err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(z.BinPath, "attach", "-c", z.SessionName)
+	var args []string
+	if strings.TrimSpace(opts.ToggleTUIKey) != "" && strings.TrimSpace(opts.RuntimeConfigPath) != "" {
+		writtenPath, injected, err := WriteRuntimeZellijConfig(opts.RuntimeConfigPath, opts.ToggleTUIKey, opts.DeltaMuxBin)
+		if err != nil {
+			return nil, err
+		}
+		if injected && writtenPath != "" {
+			args = append(args, "--config", writtenPath)
+		}
+	}
+	args = append(args, "attach", "-c", z.SessionName)
+	cmd := exec.Command(z.BinPath, args...)
 	cmd.Env = z.zellijEnv()
 	return cmd, nil
+}
+
+// WriteRuntimeZellijConfig reads the user's native Zellij config (if any), merges the
+// delta-mux floating TUI hotkey via MergeToggleTUIKeybind, and atomically writes the
+// result to runtimePath when injection occurs.
+func WriteRuntimeZellijConfig(runtimePath, key, deltaMuxBin string) (writtenPath string, injected bool, err error) {
+	_, nativeContent, _ := FindNativeZellijConfig()
+	merged, injected, err := MergeToggleTUIKeybind(nativeContent, key, deltaMuxBin)
+	if err != nil || !injected {
+		return "", injected, err
+	}
+
+	dir := filepath.Dir(runtimePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", false, fmt.Errorf("create runtime zellij config dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".zellij-runtime-*.kdl")
+	if err != nil {
+		return "", false, fmt.Errorf("create temp runtime zellij config: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if _, err := tmp.WriteString(merged); err != nil {
+		cleanup()
+		return "", false, fmt.Errorf("write runtime zellij config: %w", err)
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		cleanup()
+		return "", false, fmt.Errorf("chmod runtime zellij config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", false, fmt.Errorf("close runtime zellij config: %w", err)
+	}
+	if err := os.Rename(tmpPath, runtimePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", false, fmt.Errorf("rename runtime zellij config: %w", err)
+	}
+	return runtimePath, true, nil
+}
+
+// HasDeltaMuxKeybind reports whether content already defines an active (non-commented)
+// delta-mux binding inside its top-level keybinds block.
+func HasDeltaMuxKeybind(content string) bool {
+	openBrace, closeBrace, ok := findFirstKeybindsBlock(content)
+	if !ok {
+		return false
+	}
+	stripped := stripKDLComments(content[openBrace+1 : closeBrace])
+	return strings.Contains(stripped, "delta-mux")
+}
+
+// MergeToggleTUIKeybind merges a floating delta-mux TUI hotkey into nativeContent without
+// overwriting existing Zellij keybindings or adding clear-defaults.
+func MergeToggleTUIKeybind(nativeContent, key, deltaMuxBin string) (merged string, injected bool, err error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nativeContent, false, nil
+	}
+	if strings.ContainsAny(key, "\r\n") {
+		return "", false, fmt.Errorf("toggle_tui_key must not contain newlines")
+	}
+	bin := strings.TrimSpace(deltaMuxBin)
+	if bin == "" {
+		bin = "delta-mux"
+	}
+	if HasDeltaMuxKeybind(nativeContent) {
+		return nativeContent, false, nil
+	}
+
+	sharedLines := []string{
+		`// Injected by delta-mux (configure toggle_tui_key in ~/.config/delta-mux/config.toml; set "" to disable)`,
+		`shared {`,
+		fmt.Sprintf(`    bind %s {`, kdlQuote(key)),
+		fmt.Sprintf(`        Run %s "tui" "--close-on-select" {`, kdlQuote(bin)),
+		`            floating true`,
+		`            close_on_exit true`,
+		`            x "6%"`,
+		`            y "6%"`,
+		`            width "88%"`,
+		`            height "88%"`,
+		`        }`,
+		`    }`,
+		`}`,
+	}
+	var indented strings.Builder
+	for i, line := range sharedLines {
+		if i > 0 {
+			indented.WriteByte('\n')
+		}
+		indented.WriteString("    ")
+		indented.WriteString(line)
+	}
+	indentedShared := indented.String()
+
+	if _, closeBrace, ok := findFirstKeybindsBlock(nativeContent); ok {
+		prefix := nativeContent[:closeBrace]
+		suffix := nativeContent[closeBrace:]
+		lastNL := strings.LastIndexByte(prefix, '\n')
+		trailingLine := prefix[lastNL+1:]
+		if lastNL >= 0 && strings.TrimSpace(trailingLine) == "" {
+			return nativeContent[:lastNL+1] + indentedShared + "\n" + trailingLine + suffix, true, nil
+		}
+		return prefix + "\n" + indentedShared + "\n" + suffix, true, nil
+	}
+
+	var out strings.Builder
+	out.WriteString(nativeContent)
+	if nativeContent != "" {
+		if !strings.HasSuffix(nativeContent, "\n") {
+			out.WriteByte('\n')
+		}
+		if !strings.HasSuffix(nativeContent, "\n\n") {
+			out.WriteByte('\n')
+		}
+	}
+	out.WriteString("keybinds {\n")
+	out.WriteString(indentedShared)
+	out.WriteString("\n}\n")
+	return out.String(), true, nil
+}
+
+func kdlQuote(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// skipKDLString advances past a quoted string ("...") or raw string (r"...", r#"..."#, #"..."#).
+// Returns (endIndex, true) if src[i:] starts a string literal, or (i, false) otherwise.
+func skipKDLString(src string, i int) (int, bool) {
+	n := len(src)
+	if i >= n {
+		return i, false
+	}
+	if src[i] == '"' {
+		j := i + 1
+		for j < n {
+			if src[j] == '\\' {
+				j += 2
+				continue
+			}
+			if src[j] == '"' {
+				return j + 1, true
+			}
+			j++
+		}
+		return n, true
+	}
+
+	// Raw string: optional 'r' (not preceded by identifier char), one or more '#' (or zero if 'r' present), then '"'.
+	if src[i] == 'r' || src[i] == '#' {
+		if src[i] == 'r' && i > 0 && isKDLIdentContinue(src[i-1]) {
+			return i, false
+		}
+		j := i
+		if src[j] == 'r' {
+			j++
+		}
+		hashes := 0
+		for j < n && src[j] == '#' {
+			hashes++
+			j++
+		}
+		if (src[i] == 'r' || hashes > 0) && j < n && src[j] == '"' {
+			j++ // past opening quote
+			for j < n {
+				if src[j] == '"' {
+					k := j + 1
+					matched := 0
+					for matched < hashes && k < n && src[k] == '#' {
+						matched++
+						k++
+					}
+					if matched == hashes {
+						return k, true
+					}
+				}
+				j++
+			}
+			return n, true
+		}
+	}
+	return i, false
+}
+
+// skipKDLComment advances past //...\n or nested /*...*/ comments.
+func skipKDLComment(src string, i int) (int, bool) {
+	n := len(src)
+	if i+1 >= n || src[i] != '/' {
+		return i, false
+	}
+	if src[i+1] == '/' {
+		j := i + 2
+		for j < n && src[j] != '\n' {
+			j++
+		}
+		return j, true
+	}
+	if src[i+1] == '*' {
+		depth := 1
+		j := i + 2
+		for j < n && depth > 0 {
+			if j+1 < n && src[j] == '/' && src[j+1] == '*' {
+				depth++
+				j += 2
+				continue
+			}
+			if j+1 < n && src[j] == '*' && src[j+1] == '/' {
+				depth--
+				j += 2
+				continue
+			}
+			j++
+		}
+		return j, true
+	}
+	return i, false
+}
+
+func stripKDLComments(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	for i := 0; i < len(src); {
+		if next, ok := skipKDLString(src, i); ok {
+			b.WriteString(src[i:next])
+			i = next
+			continue
+		}
+		if next, ok := skipKDLComment(src, i); ok {
+			// Preserve newline boundary for // comments so adjacent lines stay separated.
+			i = next
+			continue
+		}
+		b.WriteByte(src[i])
+		i++
+	}
+	return b.String()
+}
+
+func isKDLIdentContinue(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+func findFirstKeybindsBlock(src string) (openBrace, closeBrace int, ok bool) {
+	n := len(src)
+	depth := 0
+	slashdash := false
+	slashdashSeenToken := false
+	atNodeStart := true
+	lineCont := false
+	inKeybindsHeader := false
+
+	for i := 0; i < n; {
+		if next, isStr := skipKDLString(src, i); isStr {
+			lineCont = false
+			atNodeStart = false
+			if slashdash {
+				slashdashSeenToken = true
+			}
+			i = next
+			continue
+		}
+		if next, isCmt := skipKDLComment(src, i); isCmt {
+			i = next
+			continue
+		}
+
+		c := src[i]
+		if depth == 0 {
+			if c == '/' && i+1 < n && src[i+1] == '-' {
+				slashdash = true
+				slashdashSeenToken = false
+				inKeybindsHeader = false
+				lineCont = false
+				i += 2
+				continue
+			}
+			if c == '\\' {
+				lineCont = true
+				i++
+				continue
+			}
+			if c == '\n' || c == '\r' || c == ';' {
+				if c == ';' || !lineCont {
+					if !slashdash || slashdashSeenToken || c == ';' {
+						slashdash = false
+						slashdashSeenToken = false
+					}
+					inKeybindsHeader = false
+					atNodeStart = true
+				}
+				if c == '\n' {
+					lineCont = false
+				}
+				i++
+				continue
+			}
+			if c == ' ' || c == '\t' {
+				i++
+				continue
+			}
+			lineCont = false
+
+			if c == '{' {
+				if inKeybindsHeader && !slashdash {
+					openBrace = i
+					// Scan to matching '}'
+					bDepth := 1
+					j := i + 1
+					for j < n && bDepth > 0 {
+						if next, isStr := skipKDLString(src, j); isStr {
+							j = next
+							continue
+						}
+						if next, isCmt := skipKDLComment(src, j); isCmt {
+							j = next
+							continue
+						}
+						if src[j] == '{' {
+							bDepth++
+						} else if src[j] == '}' {
+							bDepth--
+							if bDepth == 0 {
+								return openBrace, j, true
+							}
+						}
+						j++
+					}
+					return 0, 0, false
+				}
+				if slashdash {
+					slashdashSeenToken = true
+				}
+				atNodeStart = false
+				depth++
+				i++
+				continue
+			}
+
+			if atNodeStart && !slashdash && strings.HasPrefix(src[i:], "keybinds") {
+				end := i + len("keybinds")
+				nextOK := end == n || !isKDLIdentContinue(src[end])
+				if nextOK {
+					inKeybindsHeader = true
+					atNodeStart = false
+					i = end
+					continue
+				}
+			}
+
+			if slashdash {
+				slashdashSeenToken = true
+			}
+			atNodeStart = false
+			i++
+			continue
+		}
+
+		// depth > 0 (inside a non-keybinds block, or a slashdashed block)
+		if c == '{' {
+			depth++
+		} else if c == '}' {
+			depth--
+			if depth == 0 {
+				slashdash = false
+				slashdashSeenToken = false
+				atNodeStart = true
+			}
+		}
+		i++
+	}
+
+	return 0, 0, false
 }
 
 // WriteLauncherScript creates an executable shell launcher for a worktree tab so env vars,

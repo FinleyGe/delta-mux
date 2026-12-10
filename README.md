@@ -90,35 +90,26 @@ delta-mux
 | `?` | Show full keyboard shortcuts reference |
 | `q` / `Esc` | Close TUI |
 
-### Recommended Zellij Setup (Optional)
+### Zellij Integration & Floating TUI Hotkey
 
-`delta-mux` uses your native Zellij setup as-is and **never modifies or overrides your Zellij keybindings**. Inside any pane, run `delta-mux` to open the worktree manager TUI.
+`delta-mux` keeps your native `~/.config/zellij/config.kdl` **read-only** and preserves all of Zellij's built-in and custom keybindings. When attaching/starting the session, `delta-mux` generates a lightweight runtime overlay (`~/.local/share/delta-mux/zellij.runtime.kdl`) that injects only the floating TUI toggle hotkey:
+
+- **Default hotkey**: `Ctrl + \` (toggles the floating `delta-mux` TUI from any pane).
+- **Customize or disable**: set `toggle_tui_key` in `~/.config/delta-mux/config.toml` (e.g. `toggle_tui_key = "Ctrl Space"`, or `toggle_tui_key = ""` to disable auto-injection).
+- **Zero duplicate injection**: if your native `config.kdl` already defines a `delta-mux` binding, `delta-mux` skips injection automatically.
+
+Inside any pane, you can also run `delta-mux` directly to open the worktree manager TUI.
 
 If you run coding agents (`agy`, `claude`, `codex`) or terminal editors that use `Ctrl+p`, `Ctrl+o`, `Ctrl+b`, or `Ctrl+t`, we recommend enabling Zellij's **locked mode** by default in `~/.config/zellij/config.kdl` (press Zellij's default `Ctrl+g` anytime to toggle between `locked` and `normal` mode):
 
 ```kdl
 // Avoid Ctrl+p/o/b/t shortcut conflicts with coding agents (agy / claude / codex).
 // Press Ctrl+g (Zellij default) to toggle between locked and normal mode.
+// Note: delta-mux automatically injects the floating TUI hotkey (default: Ctrl \) on startup.
 default_mode "locked"
-
-// Optional: bind a hotkey to toggle the floating delta-mux TUI from any pane.
-keybinds {
-    shared {
-        bind "Ctrl \\" {
-            Run "delta-mux" "tui" "--close-on-select" {
-                floating true
-                close_on_exit true
-                x "6%"
-                y "6%"
-                width "88%"
-                height "88%"
-            }
-        }
-    }
-}
 ```
 
-Run `delta-mux doctor` anytime to check whether `default_mode "locked"` is active in your Zellij config.
+Run `delta-mux doctor` anytime to inspect the floating hotkey status and check whether `default_mode "locked"` is active in your Zellij config.
 
 ## CLI Reference
 
@@ -164,6 +155,7 @@ Press `s` (or `,`) inside the TUI to edit the default preset, per-preset startup
 ```toml
 mux = "zellij"
 zellij_session = "delta-mux"
+toggle_tui_key = "Ctrl \\" # Zellij floating TUI hotkey (set "" to disable auto-injection)
 default_preset = "agy"
 resume_policy = "ask" # "ask" | "last" | "new"
 

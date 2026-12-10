@@ -90,35 +90,26 @@ delta-mux
 | `?` | 查看完整快捷键帮助 |
 | `q` / `Esc` | 关闭 TUI |
 
-### Zellij 推荐配置（可选）
+### Zellij 集成与悬浮窗快捷键
 
-`delta-mux` 会直接复用你本地的原生 Zellij 环境，**不会注入或覆盖你的 Zellij 配置与快捷键**。在任意终端窗格中直接运行 `delta-mux` 即可打开工作区管理 TUI。
+`delta-mux` 会**保持你本地原生 `~/.config/zellij/config.kdl` 只读不动**，完整保留所有 Zellij 原生及自定义快捷键。在启动或附着会话时，`delta-mux` 会生成一份轻量运行时叠加配置（`~/.local/share/delta-mux/zellij.runtime.kdl`），仅注入悬浮 TUI 呼出热键：
+
+- **默认快捷键**：`Ctrl + \`（在任意窗格一键呼出/收起 `delta-mux` 悬浮 TUI）。
+- **自定义或关闭**：可在 `~/.config/delta-mux/config.toml` 中设置 `toggle_tui_key`（例如 `toggle_tui_key = "Ctrl Space"`，或设为 `""` 关闭自动注入）。
+- **不重复注入**：若你已在原生 `config.kdl` 中手动绑定过 `delta-mux`，启动时会自动跳过注入。
+
+你也可以随时在任意终端窗格中直接运行 `delta-mux` 打开工作区管理 TUI。
 
 如果你在终端里运行 `agy`、`claude`、`codex` 或各类编辑器，建议在自己的 `~/.config/zellij/config.kdl` 中将 Zellij 默认模式设为 **locked**，避免 Zellij 自身的 `Ctrl+p/o/b/t` 快捷键和 Agent/编辑器冲突（需要切 Tab、分屏或滚动时，随时按 Zellij 默认的 `Ctrl+g` 在 `locked` 和 `normal` 模式之间切换）：
 
 ```kdl
 // 避免 Ctrl+p/o/b/t 与 Coding Agent（agy / claude / codex）快捷键冲突
 // 随时按 Zellij 默认的 Ctrl+g 在 locked 与 normal 模式之间切换
+// 注：delta-mux 启动时会自动注入悬浮窗呼出快捷键（默认 Ctrl \）
 default_mode "locked"
-
-// 可选：在任意窗格一键呼出/收起 delta-mux 悬浮 TUI
-keybinds {
-    shared {
-        bind "Ctrl \\" {
-            Run "delta-mux" "tui" "--close-on-select" {
-                floating true
-                close_on_exit true
-                x "6%"
-                y "6%"
-                width "88%"
-                height "88%"
-            }
-        }
-    }
-}
 ```
 
-也可以随时运行 `delta-mux doctor` 检查当前 Zellij 配置是否已开启 `default_mode "locked"`。
+也可以随时运行 `delta-mux doctor` 检查当前悬浮窗快捷键状态以及 Zellij 配置是否已开启 `default_mode "locked"`。
 
 ## 常用 CLI 命令
 
@@ -164,6 +155,7 @@ delta-mux completion fish > ~/.config/fish/completions/delta-mux.fish
 ```toml
 mux = "zellij"
 zellij_session = "delta-mux"
+toggle_tui_key = "Ctrl \\" # Zellij 悬浮 TUI 快捷键（设为空 "" 可关闭自动注入）
 default_preset = "agy"
 resume_policy = "ask" # "ask" | "last" | "new"
 
