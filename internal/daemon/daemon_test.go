@@ -159,8 +159,12 @@ case "$1 $2" in
   "thread mount")
     THREAD="$3"
     OWNER="$5"
+    REF="wt-root#t=1.10"
+    if [ "$THREAD" = "th_child" ]; then
+      REF="wt-root#t=1.20"
+    fi
     trap 'exit 0' TERM INT
-    echo '{"operation":"mounted","thread_id":"'"$THREAD"'","owner":"'"$OWNER"'","directory":"` + mountRoot + `","worktrees":[{"reference":"wt-root#t=1.10","name":"FastGPT","directory":"` + repoMount + `","state":"active"}]}'
+    echo '{"operation":"mounted","thread_id":"'"$THREAD"'","owner":"'"$OWNER"'","directory":"` + mountRoot + `","worktrees":[{"reference":"'"$REF"'","name":"FastGPT","directory":"` + repoMount + `","state":"active"}]}'
     while true; do sleep 1; done
     ;;
   *)
@@ -1128,6 +1132,175 @@ func TestDaemonSessionsAndResumeFocus(t *testing.T) {
 	spec = fm.lastTabSpec()
 	if !spec.SkipResumePrompt {
 		t.Fatalf("expected SkipResumePrompt=true on NewSession focus, got %+v", spec)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("daemon exited with error: %v", err)
+	}
+}
+
+func TestForkSkipsWorktreeListAndMountDeduplicatesInflight(t *testing.T) {
+	t.Setenv("DELTA_MUX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	dataDir := t.TempDir()
+	mountRoot := filepath.Join(t.TempDir(), "mnt")
+	mnt1 := filepath.Join(mountRoot, "FastGPT")
+	mnt2 := filepath.Join(mountRoot, "fastgpt-pro")
+	for _, d := range []string{mnt1, mnt2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mountLog := filepath.Join(t.TempDir(), "mount.log")
+
+	bin := filepath.Join(t.TempDir(), "delta")
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = "--json" ]; then
+  shift
+fi
+case "$1 $2" in
+  "worktree list")
+    if [ "${3:-}" = "--thread" ] && [ "${4:-}" = "th_child" ]; then
+      echo '{"error":{"code":"unexpected","message":"fork must not call worktree list --thread th_child"}}'
+      exit 1
+    fi
+    echo '{"operation":"listed","worktrees":[],"managed_checkouts":[]}'
+    ;;
+  "thread list")
+    echo '[]'
+    ;;
+  "thread fork")
+    echo '{"operation":"forked","thread_id":"th_child"}'
+    ;;
+  "thread show")
+    echo '[{"id":"th_parent","name":"Parent","transcript":"USER: build multi-repo"}]'
+    ;;
+  "thread mount")
+    THREAD="$3"
+    OWNER="$5"
+    echo "mount $THREAD" >> "` + mountLog + `"
+    sleep 0.3
+    trap 'exit 0' TERM INT
+    printf '{"operation":"mounted","thread_id":"%s","owner":"%s","directory":"%s","worktrees":[{"reference":"wt-2#t=2.20","name":"fastgpt-pro","directory":"%s","state":"active"},{"reference":"wt-1#t=1.20","name":"FastGPT","directory":"%s","state":"active"}]}\n' "$THREAD" "$OWNER" "` + mountRoot + `" "` + mnt2 + `" "` + mnt1 + `"
+    while true; do sleep 1; done
+    ;;
+  *)
+    echo "{}"
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := st.Upsert(store.WorktreeNode{
+		ID:          "wt_parent",
+		Name:        "Parent Multi",
+		RepoName:    "FastGPT",
+		RepoPath:    "/Volumes/Code/FastGPT",
+		ThreadID:    "th_parent",
+		WorktreeRef: "wt-1#t=1.10",
+		Worktrees: []store.AttachedWorktree{
+			{RepoName: "FastGPT", RepoPath: "/Volumes/Code/FastGPT", WorktreeRef: "wt-1#t=1.10"},
+			{RepoName: "fastgpt-pro", RepoPath: "/Volumes/Code/FastGPT/pro", WorktreeRef: "wt-2#t=2.10"},
+		},
+		TabName: "FastGPT/Parent Multi",
+		Preset:  "shell",
+		Source:  "local",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dc, err := delta.NewClient(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fm := newFakeMux()
+	srv := NewServer("test", st, config.DefaultConfig(), dc, fm)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+
+	client := NewIPCClient(store.SocketPath(dataDir))
+	if client.HTTP.Timeout != 0 {
+		t.Fatalf("expected IPCClient HTTP.Timeout=0 (controlled by request ctx), got %v", client.HTTP.Timeout)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if hr, ok := client.Health(ctx); ok && hr.APIVersion == DaemonAPIVersion {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("daemon failed to become healthy")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 1. Fork succeeds without calling `worktree list --thread th_child`, preserves primary order and RepoPaths,
+	//    and adopts the child's newly forked refs from `thread mount`.
+	var forked ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees/"+parent.ID+"/fork", ForkWorktreeRequest{
+		Name:    "Child Multi",
+		OpenTab: false,
+	}, &forked); err != nil {
+		t.Fatalf("fork failed: %v", err)
+	}
+	child := forked.Node.Node
+	if child.WorktreeRef != "wt-1#t=1.20" || len(child.Worktrees) != 2 {
+		t.Fatalf("unexpected child worktrees after fork: ref=%q worktrees=%+v", child.WorktreeRef, child.Worktrees)
+	}
+	if child.Worktrees[0].RepoName != "FastGPT" || child.Worktrees[0].RepoPath != "/Volumes/Code/FastGPT" || child.Worktrees[0].WorktreeRef != "wt-1#t=1.20" || child.Worktrees[0].MountDir != mnt1 {
+		t.Fatalf("primary child worktree mismatch: %+v", child.Worktrees[0])
+	}
+	if child.Worktrees[1].RepoName != "fastgpt-pro" || child.Worktrees[1].RepoPath != "/Volumes/Code/FastGPT/pro" || child.Worktrees[1].WorktreeRef != "wt-2#t=2.20" || child.Worktrees[1].MountDir != mnt2 {
+		t.Fatalf("secondary child worktree mismatch: %+v", child.Worktrees[1])
+	}
+
+	// 2. Unmount child, clear mount log, and fire two concurrent focus calls:
+	//    caller 1 times out at 100ms, caller 2 waits 5s and succeeds with only 1 `thread mount` process spawned.
+	if err := client.PostJSON(ctx, "/api/worktrees/"+child.ID+"/unmount", nil, nil); err != nil {
+		t.Fatalf("unmount child failed: %v", err)
+	}
+	if err := os.WriteFile(mountLog, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	errCh1 := make(chan error, 1)
+	errCh2 := make(chan error, 1)
+	go func() {
+		shortCtx, shortCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer shortCancel()
+		errCh1 <- client.PostJSON(shortCtx, "/api/worktrees/"+child.ID+"/focus", FocusWorktreeRequest{}, nil)
+	}()
+	go func() {
+		longCtx, longCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer longCancel()
+		var resp ActionNodeResponse
+		errCh2 <- client.PostJSON(longCtx, "/api/worktrees/"+child.ID+"/focus", FocusWorktreeRequest{}, &resp)
+	}()
+
+	if err1 := <-errCh1; err1 == nil {
+		t.Fatal("expected short-timeout focus caller 1 to fail with timeout")
+	}
+	if err2 := <-errCh2; err2 != nil {
+		t.Fatalf("expected long-timeout focus caller 2 to succeed despite caller 1 cancellation: %v", err2)
+	}
+
+	logRaw, err := os.ReadFile(mountLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Fields(strings.TrimSpace(string(logRaw)))
+	mountCount := strings.Count(string(logRaw), "mount th_child")
+	if mountCount != 1 {
+		t.Fatalf("expected exactly 1 in-flight thread mount invocation, got %d (fields=%v, raw=%q)", mountCount, lines, string(logRaw))
 	}
 
 	cancel()

@@ -40,7 +40,8 @@ func NewIPCClient(socketPath string) *IPCClient {
 		SocketPath: socketPath,
 		HTTP: &http.Client{
 			Transport: tr,
-			Timeout:   60 * time.Second,
+			// Per-request timeouts are controlled via each request's ctx so long multi-repo mounts are not cut off at 60s.
+			Timeout: 0,
 		},
 	}
 }

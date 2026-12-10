@@ -320,7 +320,7 @@ func cmdNew(args []string) error {
 		repos = append(repos, cwd)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	client, _, err := ensureClient(ctx)
 	if err != nil {
@@ -366,7 +366,7 @@ func cmdAttach(args []string) error {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	client, _, err := ensureClient(ctx)
 	if err != nil {
@@ -406,7 +406,7 @@ func cmdDetach(args []string) error {
 		req = daemon.DetachRepoRequest{WorktreeRef: spec, RepoName: spec}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	client, _, err := ensureClient(ctx)
 	if err != nil {
@@ -435,7 +435,7 @@ func cmdFork(args []string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	client, _, err := ensureClient(ctx)
 	if err != nil {
@@ -518,7 +518,7 @@ func cmdDiff(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: delta-mux diff <id-or-name>")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	client, _, err := ensureClient(ctx)
 	if err != nil {
@@ -557,7 +557,7 @@ func cmdMerge(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: delta-mux merge <id-or-name>")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	client, _, err := ensureClient(ctx)
 	if err != nil {
@@ -583,7 +583,7 @@ func cmdUnmount(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: delta-mux unmount <id-or-name>")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	client, _, err := ensureClient(ctx)
 	if err != nil {
@@ -601,7 +601,7 @@ func cmdArchive(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: delta-mux archive <id-or-name>")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	client, _, err := ensureClient(ctx)
 	if err != nil {
@@ -622,7 +622,7 @@ func cmdUnarchive(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: delta-mux unarchive <id-or-name>")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	client, _, err := ensureClient(ctx)
 	if err != nil {
@@ -666,7 +666,7 @@ func cmdAdopt(args []string) error {
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	client, _, err := ensureClient(ctx)
 	if err != nil {
@@ -1197,7 +1197,7 @@ func cmdResume(args []string) error {
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	client, cfg, err := ensureClient(ctx)
 	if err != nil {

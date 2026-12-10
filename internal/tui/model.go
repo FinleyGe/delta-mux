@@ -1035,7 +1035,7 @@ func (m Model) syncAndFetchStateCmd() tea.Cmd {
 func (m Model) createWorktreeCmd(req daemon.CreateWorktreeRequest) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 		var resp daemon.ActionNodeResponse
 		if err := c.PostJSON(ctx, "/api/worktrees", req, &resp); err != nil {
@@ -1057,7 +1057,7 @@ func (m Model) createWorktreeCmd(req daemon.CreateWorktreeRequest) tea.Cmd {
 func (m Model) forkWorktreeCmd(parentID string, req daemon.ForkWorktreeRequest) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 		var resp daemon.ActionNodeResponse
 		if err := c.PostJSON(ctx, "/api/worktrees/"+parentID+"/fork", req, &resp); err != nil {
@@ -1079,7 +1079,7 @@ func (m Model) forkWorktreeCmd(parentID string, req daemon.ForkWorktreeRequest) 
 func (m Model) focusWorktreeCmd(id string, req daemon.FocusWorktreeRequest, closeAfter bool) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 		var resp daemon.ActionNodeResponse
 		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/focus", req, &resp); err != nil {
@@ -1128,7 +1128,7 @@ func (m Model) fetchSessionsCmd(nv daemon.NodeView, openPaneIfTabOpen bool, auto
 func (m Model) diffWorktreeCmd(id string) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		var resp daemon.DiffResponse
 		err := c.GetJSON(ctx, "/api/worktrees/"+id+"/diff", &resp)
@@ -1139,7 +1139,7 @@ func (m Model) diffWorktreeCmd(id string) tea.Cmd {
 func (m Model) mergeWorktreeCmd(id string) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 		var resp daemon.MergeResponse
 		err := c.PostJSON(ctx, "/api/worktrees/"+id+"/merge", nil, &resp)
@@ -1150,7 +1150,7 @@ func (m Model) mergeWorktreeCmd(id string) tea.Cmd {
 func (m Model) unmountWorktreeCmd(id string) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		var resp daemon.ActionNodeResponse
 		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/unmount", nil, &resp); err != nil {
@@ -1167,7 +1167,7 @@ func (m Model) unmountWorktreeCmd(id string) tea.Cmd {
 func (m Model) archiveWorktreeCmd(id string) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		var resp daemon.ActionNodeResponse
 		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/archive", nil, &resp); err != nil {
@@ -1184,7 +1184,7 @@ func (m Model) archiveWorktreeCmd(id string) tea.Cmd {
 func (m Model) unarchiveWorktreeCmd(id string) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 		var resp daemon.ActionNodeResponse
 		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/unarchive", nil, &resp); err != nil {
@@ -1237,7 +1237,7 @@ func (m Model) updatePresetCmd(id, preset string) tea.Cmd {
 func (m Model) attachRepoCmd(id, repoPath string) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 		var resp daemon.ActionNodeResponse
 		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/attach", daemon.AttachRepoRequest{RepoPath: repoPath}, &resp); err != nil {
@@ -1254,7 +1254,7 @@ func (m Model) attachRepoCmd(id, repoPath string) tea.Cmd {
 func (m Model) detachRepoCmd(id, worktreeRef, repoName string) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 		var resp daemon.ActionNodeResponse
 		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/detach", daemon.DetachRepoRequest{
@@ -1274,7 +1274,7 @@ func (m Model) detachRepoCmd(id, worktreeRef, repoName string) tea.Cmd {
 func (m Model) openProjectPaneCmd(id, worktreeRef, repoName string) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 		var resp daemon.ActionNodeResponse
 		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/pane", daemon.OpenProjectPaneRequest{

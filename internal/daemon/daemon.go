@@ -26,6 +26,15 @@ import (
 	"github.com/FinleyGe/delta-mux/internal/store"
 )
 
+const mountReadyTimeout = 3 * time.Minute
+
+type inflightMount struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	info   delta.MountedThread
+	err    error
+}
+
 // Server supervises Delta worktree mounts and serves the local Unix socket IPC API.
 type Server struct {
 	Version      string
@@ -37,6 +46,7 @@ type Server struct {
 
 	mu                  sync.RWMutex
 	mounts              map[string]*delta.MountProcess
+	mounting            map[string]*inflightMount
 	mountErrs           map[string]string
 	discoveredRepos     []RepoSuggestion
 	discoveredReposTime time.Time
@@ -67,12 +77,23 @@ func NewServer(version string, st *store.Store, cfg config.Config, deltaClient *
 		Delta:               deltaClient,
 		Mux:                 drv,
 		mounts:              make(map[string]*delta.MountProcess),
+		mounting:            make(map[string]*inflightMount),
 		mountErrs:           make(map[string]string),
 		treeChecked:         make(map[string]bool),
 		parentThreadByChild: make(map[string]string),
 		initialSyncCh:       make(chan struct{}),
 		shutdownCh:          make(chan struct{}),
 	}
+}
+
+func (s *Server) daemonBaseContext() context.Context {
+	s.syncStateMu.Lock()
+	ctx := s.baseCtx
+	s.syncStateMu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
 }
 
 func (s *Server) markInitialSyncDone() {
@@ -209,7 +230,18 @@ func (s *Server) stopAllMounts() {
 		procs = append(procs, mp)
 		delete(s.mounts, id)
 	}
+	cancels := make([]context.CancelFunc, 0, len(s.mounting))
+	for id, inf := range s.mounting {
+		if inf.cancel != nil {
+			cancels = append(cancels, inf.cancel)
+		}
+		delete(s.mounting, id)
+	}
 	s.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
 
 	var wg sync.WaitGroup
 	for _, mp := range procs {
@@ -240,7 +272,7 @@ func (s *Server) remountActiveNodes(ctx context.Context) {
 		}
 		go func(node store.WorktreeNode) {
 			defer func() { <-sem }()
-			mCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			mCtx, cancel := context.WithTimeout(ctx, mountReadyTimeout)
 			defer cancel()
 			mt, err := s.ensureMounted(mCtx, node)
 			if err != nil {
@@ -999,52 +1031,65 @@ func (s *Server) forkWorktree(ctx context.Context, parentRef string, req ForkWor
 	}
 	presetName, _ := cfg.ResolvePreset(parent.RepoPath, presetReq)
 
+	forkStart := time.Now()
 	// Fork as an isolated subthread (NEVER --shared-worktrees).
 	forkRes, err := s.Delta.ThreadForkSubthread(ctx, parent.ThreadID, rawName)
 	if err != nil {
 		return ActionNodeResponse{}, fmt.Errorf("delta thread fork: %w", err)
 	}
+	forkElapsed := time.Since(forkStart)
 	childThreadID := forkRes.EffectiveThreadID()
 
-	// Resolve all forked child worktree references, preserving parent's primary order and local RepoPaths.
-	childWT, err := s.Delta.WorktreeList(ctx, childThreadID)
-	if err != nil {
-		return ActionNodeResponse{}, fmt.Errorf("list forked worktrees: %w", err)
-	}
-	childWorktrees := buildAttachedFromList(childWT.Worktrees, parent.EffectiveWorktrees(), cfg)
-	childRef := pickWorktreeRef(childWT.Worktrees, parent.RepoName)
-	if len(childWorktrees) > 0 && childWorktrees[0].WorktreeRef != "" {
-		childRef = childWorktrees[0].WorktreeRef
+	// Preserve parent's repository ordering and local RepoPaths as a skeleton without copying parent
+	// WorktreeRefs or MountDirs; ensureMounted will populate the child's newly forked refs and dirs
+	// directly from `delta thread mount` without an extra Cloud-blocking `worktree list --thread`.
+	parentWTs := parent.EffectiveWorktrees()
+	childWorktrees := make([]store.AttachedWorktree, 0, len(parentWTs))
+	for _, pw := range parentWTs {
+		childWorktrees = append(childWorktrees, store.AttachedWorktree{
+			RepoName: pw.RepoName,
+			RepoPath: pw.RepoPath,
+		})
 	}
 
 	nodeID := store.NewNodeID()
 	child := store.WorktreeNode{
-		ID:          nodeID,
-		ParentID:    parent.ID,
-		Name:        name,
-		RepoName:    parent.RepoName,
-		RepoPath:    parent.RepoPath,
-		Tag:         tag,
-		ThreadID:    childThreadID,
-		WorktreeRef: childRef,
-		Worktrees:   childWorktrees,
-		OwnerID:     "delta-mux-" + nodeID,
-		TabName:     uniqueTabName(s.Store, parent.RepoName, name),
-		Preset:      presetName,
-		Source:      "local",
-		AutoMount:   true,
+		ID:        nodeID,
+		ParentID:  parent.ID,
+		Name:      name,
+		RepoName:  parent.RepoName,
+		RepoPath:  parent.RepoPath,
+		Tag:       tag,
+		ThreadID:  childThreadID,
+		Worktrees: childWorktrees,
+		OwnerID:   "delta-mux-" + nodeID,
+		TabName:   uniqueTabName(s.Store, parent.RepoName, name),
+		Preset:    presetName,
+		Source:    "local",
+		AutoMount: true,
 	}
-	child.SyncPrimaryFromWorktrees()
+	// Persist the child node immediately so a subsequent mount delay/retry never leaves an orphan thread.
 	child, err = s.Store.Upsert(child)
 	if err != nil {
 		return ActionNodeResponse{}, err
 	}
 
+	mountStart := time.Now()
 	mt, err := s.ensureMounted(ctx, child)
+	mountElapsed := time.Since(mountStart)
 	if err != nil {
 		return ActionNodeResponse{}, fmt.Errorf("mount forked worktree: %w", err)
 	}
 	applyMountedInfo(&child, mt, cfg)
+
+	// Fallback only if `delta thread mount` omitted worktree references.
+	if child.WorktreeRef == "" {
+		if childWT, wErr := s.Delta.WorktreeList(ctx, childThreadID); wErr == nil && len(childWT.Worktrees) > 0 {
+			child.Worktrees = buildAttachedFromList(childWT.Worktrees, childWorktrees, cfg)
+			child.SyncPrimaryFromWorktrees()
+			applyMountedInfo(&child, mt, cfg)
+		}
+	}
 
 	// Generate handoff.md combining parent summary, git snapshot, and subtask prompt.
 	if handoffPath, hErr := handoff.Generate(ctx, handoff.GenerateOptions{
@@ -1070,6 +1115,13 @@ func (s *Server) forkWorktree(ctx context.Context, parentRef string, req ForkWor
 		child = updated
 		notice = note
 	}
+	log.Printf("fork %s (%s) from %s: subthread=%s mount=%s total=%s repos=%d",
+		child.ID, child.Name, parent.ID,
+		forkElapsed.Round(time.Millisecond),
+		mountElapsed.Round(time.Millisecond),
+		time.Since(forkStart).Round(time.Millisecond),
+		len(child.EffectiveWorktrees()),
+	)
 	return ActionNodeResponse{
 		Node:      s.buildNodeView(child, tabOpened),
 		TabOpened: tabOpened,
@@ -2044,44 +2096,93 @@ func (s *Server) isTabOpen(ctx context.Context, tabName string) bool {
 }
 
 func (s *Server) ensureMounted(ctx context.Context, node store.WorktreeNode) (delta.MountedThread, error) {
-	s.mu.RLock()
+	if err := ctx.Err(); err != nil {
+		return delta.MountedThread{}, err
+	}
+
+	s.mu.Lock()
 	if mp, ok := s.mounts[node.ID]; ok {
 		info := mp.ReadyInfo()
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return info, nil
 	}
-	s.mu.RUnlock()
+	if inf, ok := s.mounting[node.ID]; ok {
+		s.mu.Unlock()
+		select {
+		case <-inf.done:
+			return inf.info, inf.err
+		case <-ctx.Done():
+			return delta.MountedThread{}, ctx.Err()
+		}
+	}
 
 	owner := node.OwnerID
 	if owner == "" {
 		owner = "delta-mux-" + node.ID
 	}
-	mp, err := s.Delta.StartThreadMount(ctx, node.ThreadID, owner, false)
-	if err != nil {
-		s.mu.Lock()
-		s.mountErrs[node.ID] = err.Error()
-		s.mu.Unlock()
-		return delta.MountedThread{}, err
+	baseCtx := s.daemonBaseContext()
+	mountCtx, cancel := context.WithTimeout(baseCtx, mountReadyTimeout)
+	inf := &inflightMount{
+		done:   make(chan struct{}),
+		cancel: cancel,
 	}
-
-	s.mu.Lock()
-	s.mounts[node.ID] = mp
-	delete(s.mountErrs, node.ID)
+	s.mounting[node.ID] = inf
 	s.mu.Unlock()
 
-	go func(id string, proc *delta.MountProcess) {
-		exitErr := <-proc.Done()
-		s.mu.Lock()
-		if cur, ok := s.mounts[id]; ok && cur == proc {
-			delete(s.mounts, id)
-			if exitErr != nil {
-				s.mountErrs[id] = exitErr.Error()
-			}
-		}
-		s.mu.Unlock()
-	}(node.ID, mp)
+	go func(n store.WorktreeNode, ownerID string, flight *inflightMount, mCtx context.Context, mCancel context.CancelFunc) {
+		mountStart := time.Now()
+		defer close(flight.done)
+		defer mCancel()
 
-	return mp.ReadyInfo(), nil
+		mp, err := s.Delta.StartThreadMount(mCtx, n.ThreadID, ownerID, false)
+		elapsed := time.Since(mountStart).Round(time.Millisecond)
+		if err != nil {
+			log.Printf("mount %s (%s): failed after %s: %v", n.ID, n.Name, elapsed, err)
+			s.mu.Lock()
+			if s.mounting[n.ID] == flight {
+				delete(s.mounting, n.ID)
+				s.mountErrs[n.ID] = err.Error()
+			}
+			s.mu.Unlock()
+			flight.err = err
+			return
+		}
+
+		s.mu.Lock()
+		if s.mounting[n.ID] != flight {
+			s.mu.Unlock()
+			go func() { _ = mp.Stop(2 * time.Second) }()
+			flight.err = context.Canceled
+			return
+		}
+		delete(s.mounting, n.ID)
+		s.mounts[n.ID] = mp
+		delete(s.mountErrs, n.ID)
+		info := mp.ReadyInfo()
+		s.mu.Unlock()
+
+		log.Printf("mount %s (%s): ready with %d worktree(s) in %s", n.ID, n.Name, len(info.Worktrees), elapsed)
+		flight.info = info
+
+		go func(id string, proc *delta.MountProcess) {
+			exitErr := <-proc.Done()
+			s.mu.Lock()
+			if cur, ok := s.mounts[id]; ok && cur == proc {
+				delete(s.mounts, id)
+				if exitErr != nil {
+					s.mountErrs[id] = exitErr.Error()
+				}
+			}
+			s.mu.Unlock()
+		}(n.ID, mp)
+	}(node, owner, inf, mountCtx, cancel)
+
+	select {
+	case <-inf.done:
+		return inf.info, inf.err
+	case <-ctx.Done():
+		return delta.MountedThread{}, ctx.Err()
+	}
 }
 
 func (s *Server) stopMount(nodeID string) {
@@ -2089,7 +2190,15 @@ func (s *Server) stopMount(nodeID string) {
 	mp := s.mounts[nodeID]
 	delete(s.mounts, nodeID)
 	delete(s.mountErrs, nodeID)
+	var cancelMount context.CancelFunc
+	if inf, ok := s.mounting[nodeID]; ok {
+		cancelMount = inf.cancel
+		delete(s.mounting, nodeID)
+	}
 	s.mu.Unlock()
+	if cancelMount != nil {
+		cancelMount()
+	}
 	if mp != nil {
 		_ = mp.Stop(10 * time.Second)
 	}
