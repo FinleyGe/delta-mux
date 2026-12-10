@@ -550,6 +550,18 @@ func TestInjectExtraDirArgs(t *testing.T) {
 	if got := InjectExtraDirArgs(`codex resume '01a0-id'`, extra); got != wantCodexResume {
 		t.Fatalf("codex resume:\n got: %s\nwant: %s", got, wantCodexResume)
 	}
+	wantOmp := `omp --add-dir '/Users/finleyge/Library/Application Support/delta/worktrees/abc/delta-mux' --add-dir '/Volumes/Code/FastGPT'`
+	if got := InjectExtraDirArgs("omp", extra); got != wantOmp {
+		t.Fatalf("omp bare:\n got: %s\nwant: %s", got, wantOmp)
+	}
+	wantOmpPrompt := `omp --add-dir '/Users/finleyge/Library/Application Support/delta/worktrees/abc/delta-mux' --add-dir '/Volumes/Code/FastGPT' "Read $WT_HANDOFF_FILE"`
+	if got := InjectExtraDirArgs(`omp "Read $WT_HANDOFF_FILE"`, extra); got != wantOmpPrompt {
+		t.Fatalf("omp prompt:\n got: %s\nwant: %s", got, wantOmpPrompt)
+	}
+	wantOmpResume := `omp --add-dir '/Users/finleyge/Library/Application Support/delta/worktrees/abc/delta-mux' --add-dir '/Volumes/Code/FastGPT' -r '01a2-id'`
+	if got := InjectExtraDirArgs(`omp -r '01a2-id'`, extra); got != wantOmpResume {
+		t.Fatalf("omp resume:\n got: %s\nwant: %s", got, wantOmpResume)
+	}
 	wantEnvPrefix := `FOO=1 agy --add-dir '/Volumes/Code/FastGPT' --model pro`
 	if got := InjectExtraDirArgs(`FOO=1 agy --model pro`, []string{"/Volumes/Code/FastGPT"}); got != wantEnvPrefix {
 		t.Fatalf("env prefix:\n got: %s\nwant: %s", got, wantEnvPrefix)
@@ -1008,6 +1020,7 @@ func TestDaemonSessionsAndResumeFocus(t *testing.T) {
 		AgyHistoryPath:    filepath.Join(sessionTmp, "agy-history.jsonl"),
 		ClaudeProjectsDir: filepath.Join(sessionTmp, "claude"),
 		CodexSessionsDir:  filepath.Join(sessionTmp, "codex"),
+		OmpSessionsDir:    filepath.Join(sessionTmp, "omp"),
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1045,6 +1058,18 @@ func TestDaemonSessionsAndResumeFocus(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Write a discovered omp session in the active mount dir.
+	ompProjDir := filepath.Join(srv.SessionPaths.OmpSessionsDir, "-demo-repo")
+	if err := os.MkdirAll(ompProjDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ompFile := filepath.Join(ompProjDir, "2026-12-09T10-00-00-000Z_omp-disc-1.jsonl")
+	ompLines := `{"type":"title","v":1,"title":"Inspect omp session","updatedAt":"2026-12-09T10:05:00Z"}` + "\n" +
+		`{"type":"session","version":3,"id":"omp-disc-1","timestamp":"2026-12-09T10:00:00Z","cwd":"` + mountDir + `"}` + "\n"
+	if err := os.WriteFile(ompFile, []byte(ompLines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	// Record a claude session via POST /api/worktrees/{id}/sessions, plus a stale-mount session that must be filtered out.
 	if err := client.PostJSON(ctx, "/api/worktrees/"+nodeID+"/sessions", RecordSessionRequest{
 		ID:       "claude-rec-1",
@@ -1063,16 +1088,16 @@ func TestDaemonSessionsAndResumeFocus(t *testing.T) {
 		t.Fatalf("record stale session: %v", err)
 	}
 
-	// GET /api/worktrees/{id}/sessions returns only the 2 active sessions (discovered + recorded).
+	// GET /api/worktrees/{id}/sessions returns only the 3 active sessions (2 discovered + 1 recorded).
 	var sessResp SessionsResponse
 	if err := client.GetJSON(ctx, "/api/worktrees/"+nodeID+"/sessions", &sessResp); err != nil {
 		t.Fatalf("get sessions: %v", err)
 	}
-	if !sessResp.Mounted || len(sessResp.Sessions) != 2 {
-		t.Fatalf("expected 2 active sessions, got %+v", sessResp)
+	if !sessResp.Mounted || len(sessResp.Sessions) != 3 {
+		t.Fatalf("expected 3 active sessions, got %+v", sessResp)
 	}
 
-	// Filter by ?agent=agy
+	// Filter by ?agent=agy and ?agent=omp
 	var agyOnly SessionsResponse
 	if err := client.GetJSON(ctx, "/api/worktrees/"+nodeID+"/sessions?agent=agy", &agyOnly); err != nil {
 		t.Fatalf("get agy sessions: %v", err)
@@ -1080,8 +1105,15 @@ func TestDaemonSessionsAndResumeFocus(t *testing.T) {
 	if len(agyOnly.Sessions) != 1 || agyOnly.Sessions[0].ID != "agy-disc-1" {
 		t.Fatalf("expected 1 agy session, got %+v", agyOnly.Sessions)
 	}
+	var ompOnly SessionsResponse
+	if err := client.GetJSON(ctx, "/api/worktrees/"+nodeID+"/sessions?agent=omp", &ompOnly); err != nil {
+		t.Fatalf("get omp sessions: %v", err)
+	}
+	if len(ompOnly.Sessions) != 1 || ompOnly.Sessions[0].ID != "omp-disc-1" {
+		t.Fatalf("expected 1 omp session, got %+v", ompOnly.Sessions)
+	}
 
-	// StateSnapshot reports SessionCount = 2 and ResumePolicy = "ask".
+	// StateSnapshot reports SessionCount = 3 and ResumePolicy = "ask".
 	var snap StateSnapshot
 	if err := client.GetJSON(ctx, "/api/state", &snap); err != nil {
 		t.Fatalf("get state: %v", err)
@@ -1089,8 +1121,8 @@ func TestDaemonSessionsAndResumeFocus(t *testing.T) {
 	if snap.ResumePolicy != "ask" {
 		t.Fatalf("expected ResumePolicy=ask, got %q", snap.ResumePolicy)
 	}
-	if len(snap.Nodes) != 1 || snap.Nodes[0].SessionCount != 2 {
-		t.Fatalf("expected SessionCount=2 on node, got %+v", snap.Nodes)
+	if len(snap.Nodes) != 1 || snap.Nodes[0].SessionCount != 3 {
+		t.Fatalf("expected SessionCount=3 on node, got %+v", snap.Nodes)
 	}
 
 	// Focus with SessionID while tab is OPEN + OpenPaneIfTabOpen -> opens a new pane running resume command.
@@ -1119,6 +1151,20 @@ func TestDaemonSessionsAndResumeFocus(t *testing.T) {
 	spec := fm.lastTabSpec()
 	if spec.Command != "agy -r 'agy-disc-1'" || spec.Env["WT_SESSION_ID"] != "agy-disc-1" {
 		t.Fatalf("unexpected resume tab spec: %+v", spec)
+	}
+
+	// Close tab, then focus with omp SessionID -> EnsureTab runs `omp -r '<id>'`.
+	_ = fm.CloseTab(ctx, mux.TabHandle{Name: created.Node.Node.TabName})
+	var ompTabResp ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees/"+nodeID+"/focus", FocusWorktreeRequest{
+		SessionID: "omp-disc-1",
+		Agent:     "omp",
+	}, &ompTabResp); err != nil {
+		t.Fatalf("focus omp resume tab: %v", err)
+	}
+	spec = fm.lastTabSpec()
+	if spec.Command != "omp -r 'omp-disc-1'" || spec.Env["WT_SESSION_ID"] != "omp-disc-1" {
+		t.Fatalf("unexpected omp resume tab spec: %+v", spec)
 	}
 
 	// Close tab, then focus with NewSession=true -> EnsureTab sets SkipResumePrompt=true.

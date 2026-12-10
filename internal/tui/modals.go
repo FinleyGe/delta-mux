@@ -73,7 +73,7 @@ func initNewModal(repos []daemon.RepoSuggestion, presets []string, defaultPreset
 	styleTextInput(&rvi)
 
 	if len(presets) == 0 {
-		presets = []string{"agy", "claude", "shell"}
+		presets = []string{"agy", "claude", "codex", "omp", "shell"}
 	}
 	presetIdx := 0
 	for i, p := range presets {
@@ -619,7 +619,7 @@ func initForkModal(parent daemon.NodeView, presets []string, defaultPreset strin
 	ti.SetValue(parent.Node.Tag)
 
 	if len(presets) == 0 {
-		presets = []string{"agy", "claude", "shell"}
+		presets = []string{"agy", "claude", "codex", "omp", "shell"}
 	}
 	wantPreset := parent.Node.Preset
 	if wantPreset == "" {
@@ -864,7 +864,7 @@ type settingsModalState struct {
 func initSettingsModal(snap daemon.StateSnapshot) settingsModalState {
 	presets := append([]string(nil), snap.PresetOrder...)
 	if len(presets) == 0 {
-		presets = []string{"agy", "claude", "codex", "shell"}
+		presets = []string{"agy", "claude", "codex", "omp", "shell"}
 	}
 	drafts := make(map[string]config.PresetConfig, len(presets))
 	defaults := config.DefaultConfig().Presets
@@ -909,7 +909,7 @@ func initSettingsModal(snap daemon.StateSnapshot) settingsModalState {
 	}
 
 	ci := textinput.New()
-	ci.Placeholder = "Empty = login $SHELL (e.g. agy, claude, codex)"
+	ci.Placeholder = "Empty = login $SHELL (e.g. agy, claude, codex, omp)"
 	ci.CharLimit = 512
 	ci.Width = 56
 	styleTextInput(&ci)

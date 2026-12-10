@@ -28,7 +28,7 @@ Do not leave completion updates as a follow-up task. `cmd/delta-mux/completion_p
 - `internal/tui/` — Bubbletea sidebar TUI, modals, tree navigation, and floating-pane guard
 - `internal/config/` — `config.toml` schema, presets, themes, and TUI keybindings
 - `internal/store/` — Local worktree node store (`state.json`) and path helpers
-- `internal/sessions/` — Agent session discovery (`agy`, `claude`, `codex`) for mounted worktrees
+- `internal/sessions/` — Agent session discovery (`agy`, `claude`, `codex`, `omp`) for mounted worktrees
 - `internal/mux/` — Terminal multiplexer driver (Zellij) and multi-project shell shims
 - `internal/delta/` — `delta` CLI wrapper and foreground mount process manager
 

@@ -42,7 +42,7 @@ for a in "$@"; do
   printf 'ARG=%s\n' "$a"
 done
 `
-	for _, name := range []string{"agy", "claude", "codex"} {
+	for _, name := range []string{"agy", "claude", "codex", "omp"} {
 		if err := os.WriteFile(filepath.Join(realBinDir, name), []byte(fakeTool), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -188,6 +188,26 @@ done
 		t.Fatalf("codex login should bypass --add-dir:\n%s", out)
 	}
 
+	// 7b. omp shim: bare prompt gets --add-dir before prompt (without `--`); subcommands and `-V` pass through.
+	out = runShim("omp", dir1, []string{"DELTA_MUX_DIRS_FILE=" + dirsFile}, "fix bug")
+	wantOmpPrompt := strings.Join([]string{
+		"BIN=omp",
+		"ARG=--add-dir",
+		"ARG=" + dir2,
+		"ARG=--add-dir",
+		"ARG=" + dir3,
+		"ARG=fix bug",
+	}, "\n") + "\n"
+	if out != wantOmpPrompt {
+		t.Fatalf("omp prompt:\n got:\n%s\nwant:\n%s", out, wantOmpPrompt)
+	}
+	for _, args := range [][]string{{"models"}, {"session", "lease"}, {"-V"}, {"--add-dir", "/custom"}} {
+		out = runShim("omp", dir1, []string{"DELTA_MUX_DIRS_FILE=" + dirsFile}, args...)
+		if strings.Contains(out, dir2) || strings.Contains(out, dir3) {
+			t.Fatalf("omp %v should bypass --add-dir:\n%s", args, out)
+		}
+	}
+
 	// 8. Interactive resume picker hook via DELTA_MUX_BIN + DELTA_MUX_FORCE_TTY=1.
 	fakeDM := filepath.Join(root, "fake-delta-mux")
 	fakeDMScript := `#!/bin/sh
@@ -249,6 +269,27 @@ printf '%s\n' "${FAKE_PICK_RESULT:-new}"
 	}, "\n") + "\n"
 	if out != wantCodexPick {
 		t.Fatalf("codex resume pick:\n got:\n%s\nwant:\n%s", out, wantCodexPick)
+	}
+
+	// omp resume pick passes --add-dir and -r <id>
+	out = runShim("omp", dir1, []string{
+		"DELTA_MUX_DIRS_FILE=" + dirsFile,
+		"DELTA_MUX_NODE_ID=wt_1",
+		"DELTA_MUX_BIN=" + fakeDM,
+		"DELTA_MUX_FORCE_TTY=1",
+		"FAKE_PICK_RESULT=resume 01a2-omp-1",
+	})
+	wantOmpPick := strings.Join([]string{
+		"BIN=omp",
+		"ARG=--add-dir",
+		"ARG=" + dir2,
+		"ARG=--add-dir",
+		"ARG=" + dir3,
+		"ARG=-r",
+		"ARG=01a2-omp-1",
+	}, "\n") + "\n"
+	if out != wantOmpPick {
+		t.Fatalf("omp resume pick:\n got:\n%s\nwant:\n%s", out, wantOmpPick)
 	}
 
 	// cancel exits cleanly without invoking real binary

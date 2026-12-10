@@ -90,7 +90,7 @@ func (z *ZellijDriver) Version(ctx context.Context) (string, error) {
 // locked mode by default without clearing the user's existing Zellij keybindings.
 // The floating delta-mux TUI hotkey itself is auto-injected via `toggle_tui_key` in config.toml.
 func RecommendedZellijLockedConfig() string {
-	return `// Avoid Ctrl+p/o/b/t shortcut conflicts with coding agents (agy / claude / codex).
+	return `// Avoid Ctrl+p/o/b/t shortcut conflicts with coding agents (agy / claude / codex / omp).
 // Press Ctrl+g (Zellij default) to toggle between locked and normal mode.
 // Note: delta-mux automatically injects the floating TUI hotkey (default: Ctrl \) on startup.
 default_mode "locked"
@@ -744,7 +744,7 @@ func formatMultiProjectBanner(projects []string, current string) string {
 	if len(parts) <= 1 {
 		return ""
 	}
-	return fmt.Sprintf("[delta-mux] Projects: %s  ·  cd <name>  ·  agy/claude/codex auto --add-dir", strings.Join(parts, ", "))
+	return fmt.Sprintf("[delta-mux] Projects: %s  ·  cd <name>  ·  agy/claude/codex/omp auto --add-dir", strings.Join(parts, ", "))
 }
 
 func sanitizeScriptToken(s string) string {

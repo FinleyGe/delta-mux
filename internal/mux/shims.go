@@ -75,7 +75,7 @@ done
 
 if [ "$SKIP" = "0" ] && [ "$#" -gt 0 ]; then
   case "$1" in
-    -h|--help|-v|--version)
+    -h|--help|-v|-V|--version)
       SKIP=1
       ;;
   esac
@@ -90,6 +90,9 @@ if [ "$SKIP" = "0" ] && [ "$#" -gt 0 ]; then
       SKIP=1
       ;;
     codex:agents|codex:app-server|codex:apply|codex:archive|codex:cloud|codex:completion|codex:debug|codex:delete|codex:exec|codex:features|codex:help|codex:login|codex:logout|codex:mcp|codex:mcp-server|codex:migrate-rollouts|codex:queue|codex:sandbox|codex:unarchive)
+      SKIP=1
+      ;;
+    omp:acp|omp:agents|omp:anonymize|omp:auth|omp:auth-broker|omp:auth-gateway|omp:bash|omp:bench|omp:browser-relay|omp:cleanse|omp:clip|omp:collab|omp:commit|omp:completions|omp:compress|omp:config|omp:debug|omp:dry-balance|omp:find|omp:gallery|omp:gc|omp:git|omp:grep|omp:grievances|omp:help|omp:if-bench|omp:images|omp:install|omp:join|omp:login|omp:models|omp:mv|omp:play|omp:plugin|omp:predict|omp:ps|omp:read|omp:render|omp:render-system|omp:say|omp:search|omp:secrets|omp:session|omp:setup|omp:sh|omp:share|omp:shell|omp:size-bench|omp:skill|omp:spot|omp:ssh|omp:stats|omp:stream|omp:tiny-models|omp:token|omp:toks|omp:ttsr|omp:update|omp:usage|omp:wm-bench|omp:worktree|omp:zsh)
       SKIP=1
       ;;
   esac
@@ -220,7 +223,7 @@ fi
 exec "$REAL_BIN" "$@"
 `
 
-// EnsureShims creates tab-local wrapper shims for agy, claude, and codex in shimDir.
+// EnsureShims creates tab-local wrapper shims for agy, claude, codex, and omp in shimDir.
 func EnsureShims(shimDir string) error {
 	if strings.TrimSpace(shimDir) == "" {
 		return nil
@@ -228,7 +231,7 @@ func EnsureShims(shimDir string) error {
 	if err := os.MkdirAll(shimDir, 0o755); err != nil {
 		return fmt.Errorf("create shim dir: %w", err)
 	}
-	for _, name := range []string{"agy", "claude", "codex"} {
+	for _, name := range []string{"agy", "claude", "codex", "omp"} {
 		p := filepath.Join(shimDir, name)
 		if err := os.WriteFile(p, []byte(agentShimScript), 0o755); err != nil {
 			return fmt.Errorf("write %s shim: %w", name, err)

@@ -212,7 +212,7 @@ var rootCommands = []cmdSpec{
 		flagsAfterFirstPos: true,
 		flags: []flagSpec{
 			{name: "session", argKind: argSessionID, description: "Explicit session ID to resume"},
-			{name: "agent", argKind: argAgent, description: "Agent name (agy, claude, codex, ...)"},
+			{name: "agent", argKind: argAgent, description: "Agent name (agy, claude, codex, omp, ...)"},
 			{name: "last", argKind: argBool, description: "Resume the most recent session without prompting"},
 		},
 	},
@@ -231,7 +231,7 @@ var sessionSubcommands = []cmdSpec{
 		positionals:        []argKind{argUnmountTarget},
 		flagsAfterFirstPos: true,
 		flags: []flagSpec{
-			{name: "agent", argKind: argAgent, description: "Filter by agent (agy, claude, codex, ...)"},
+			{name: "agent", argKind: argAgent, description: "Filter by agent (agy, claude, codex, omp, ...)"},
 			{name: "json", argKind: argBool, description: "Print JSON output"},
 		},
 	},
@@ -240,7 +240,7 @@ var sessionSubcommands = []cmdSpec{
 		description: "Record an agent session on a worktree node",
 		flags: []flagSpec{
 			{name: "node", argKind: argActiveTarget, description: "Worktree node ID or name"},
-			{name: "agent", argKind: argAgent, description: "Agent name (agy, claude, codex, ...)"},
+			{name: "agent", argKind: argAgent, description: "Agent name (agy, claude, codex, omp, ...)"},
 			{name: "id", argKind: argFreeText, description: "Session ID"},
 			{name: "title", argKind: argFreeText, description: "Optional display title"},
 			{name: "dir", argKind: argRepoPath, description: "Mounted directory path"},
@@ -251,7 +251,7 @@ var sessionSubcommands = []cmdSpec{
 		description: "Interactively pick or start an agent session (used by shims)",
 		flags: []flagSpec{
 			{name: "node", argKind: argActiveTarget, description: "Worktree node ID"},
-			{name: "agent", argKind: argAgent, description: "Agent name (agy, claude, codex)"},
+			{name: "agent", argKind: argAgent, description: "Agent name (agy, claude, codex, omp)"},
 			{name: "cwd", argKind: argRepoPath, description: "Current working directory"},
 		},
 	},

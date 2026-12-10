@@ -3322,7 +3322,7 @@ func buildAddDirArgs(extraDirs []string) string {
 	return strings.Join(parts, " ")
 }
 
-// InjectExtraDirArgs injects `--add-dir <dir>` arguments into `agy` and `claude` startup commands
+// InjectExtraDirArgs injects `--add-dir <dir>` arguments into `agy`, `claude`, `codex`, and `omp` startup commands
 // when a worktree has extra attached repositories mounted. Commands that already specify `--add-dir`
 // or reference $WT_ADD_DIR_ARGS / $WT_EXTRA_DIRS / $WT_DIRS are left untouched.
 func InjectExtraDirArgs(cmdStr string, extraDirs []string) string {
@@ -3362,7 +3362,7 @@ func InjectExtraDirArgs(cmdStr string, extraDirs []string) string {
 		}
 		// tok is the binary token.
 		base := filepath.Base(tok)
-		if base != "agy" && base != "claude" && base != "codex" {
+		if base != "agy" && base != "claude" && base != "codex" && base != "omp" {
 			return cmdStr
 		}
 		prefix := trimmed[:idx]

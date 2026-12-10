@@ -306,7 +306,7 @@ func cmdNew(args []string) error {
 	fs.Var(&repos, "repo", "path to local git repository (repeatable; defaults to current directory)")
 	name := fs.String("name", "", "worktree name (optional, defaults to New Thread)")
 	tag := fs.String("tag", "", "optional tag/group (e.g. Feat, Perf)")
-	preset := fs.String("preset", "", "startup preset (e.g. agy, claude, shell)")
+	preset := fs.String("preset", "", "startup preset (e.g. agy, claude, codex, omp, shell)")
 	rev := fs.String("rev", "", "optional git revision for primary repo (defaults to HEAD)")
 	noTab := fs.Bool("no-tab", false, "do not open a Zellij tab")
 	if err := fs.Parse(args); err != nil {
@@ -974,7 +974,7 @@ func cmdSessionList(args []string) error {
 	}
 	target := args[0]
 	fs := flag.NewFlagSet("session list", flag.ContinueOnError)
-	agent := fs.String("agent", "", "filter by agent (agy, claude, codex, ...)")
+	agent := fs.String("agent", "", "filter by agent (agy, claude, codex, omp, ...)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -1027,7 +1027,7 @@ func cmdSessionList(args []string) error {
 func cmdSessionRecord(args []string) error {
 	fs := flag.NewFlagSet("session record", flag.ContinueOnError)
 	node := fs.String("node", strings.TrimSpace(os.Getenv("DELTA_MUX_NODE_ID")), "worktree node id or name")
-	agent := fs.String("agent", "", "agent name (agy, claude, codex, ...)")
+	agent := fs.String("agent", "", "agent name (agy, claude, codex, omp, ...)")
 	id := fs.String("id", "", "session ID")
 	title := fs.String("title", "", "optional display title")
 	dir := fs.String("dir", "", "mounted directory path")
@@ -1056,7 +1056,7 @@ func cmdSessionRecord(args []string) error {
 	}, nil)
 }
 
-// cmdSessionPick is invoked by tab-local agent shims (agy/claude/codex) when run bare in a TTY.
+// cmdSessionPick is invoked by tab-local agent shims (agy/claude/codex/omp) when run bare in a TTY.
 // It prints one machine-readable line to stdout:
 //   - "resume <session-id>"
 //   - "new" or "new <pre-generated-uuid>" (for claude)
@@ -1065,7 +1065,7 @@ func cmdSessionRecord(args []string) error {
 func cmdSessionPick(args []string) error {
 	fs := flag.NewFlagSet("session pick", flag.ContinueOnError)
 	node := fs.String("node", strings.TrimSpace(os.Getenv("DELTA_MUX_NODE_ID")), "worktree node id")
-	agent := fs.String("agent", "", "agent name (agy, claude, codex)")
+	agent := fs.String("agent", "", "agent name (agy, claude, codex, omp)")
 	cwd := fs.String("cwd", "", "current working directory")
 	if err := fs.Parse(args); err != nil {
 		fmt.Println("new")
@@ -1192,7 +1192,7 @@ func cmdResume(args []string) error {
 	target := args[0]
 	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
 	sessionID := fs.String("session", "", "explicit session ID to resume")
-	agent := fs.String("agent", "", "agent name (agy, claude, codex, ...)")
+	agent := fs.String("agent", "", "agent name (agy, claude, codex, omp, ...)")
 	last := fs.Bool("last", false, "resume the most recent session without prompting")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err

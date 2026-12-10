@@ -354,7 +354,7 @@ func TestCompleteFlagsInlineAndSubcommands(t *testing.T) {
 		t.Fatalf("resume --session = %v, want [agy-sess-1 claude-sess-2]", valuesOf(resSessions))
 	}
 	resAgents := Complete([]string{"resume", "wt_root01", "--agent", ""}, ctx)
-	if contains(valuesOf(resAgents), "shell") || !contains(valuesOf(resAgents), "agy") || !contains(valuesOf(resAgents), "codex") {
+	if contains(valuesOf(resAgents), "shell") || !contains(valuesOf(resAgents), "agy") || !contains(valuesOf(resAgents), "codex") || !contains(valuesOf(resAgents), "omp") {
 		t.Fatalf("resume --agent = %v, want non-shell agents", valuesOf(resAgents))
 	}
 	sessSub := Complete([]string{"session", ""}, ctx)
@@ -521,7 +521,7 @@ complete -C "delta-mux new --preset "
 		if !strings.Contains(got, "my-web\twt-web#t=1.10") {
 			t.Fatalf("fish detach completion missing my-web:\n%s", got)
 		}
-		if !strings.Contains(got, "agy\tAntigravity CLI") || !strings.Contains(got, "claude\tClaude Code CLI") {
+		if !strings.Contains(got, "agy\tAntigravity CLI") || !strings.Contains(got, "claude\tClaude Code CLI") || !strings.Contains(got, "omp\tOh My Pi CLI") {
 			t.Fatalf("fish preset completion missing expected presets:\n%s", got)
 		}
 	}
@@ -563,7 +563,7 @@ printf '%s\n' "${COMPREPLY[@]}"
 		if !strings.Contains(got, "===PRESET_EQ_A===\nagy\n") {
 			t.Fatalf("bash --preset=a completion unexpected:\n%s", got)
 		}
-		if !strings.Contains(got, "===PRESET_EQ===\n=agy\n=claude\n=codex\n=shell\n") {
+		if !strings.Contains(got, "===PRESET_EQ===\n=agy\n=claude\n=codex\n=omp\n=shell\n") {
 			t.Fatalf("bash --preset= completion unexpected:\n%s", got)
 		}
 		if !strings.Contains(got, "===DETACH===\nmy-api\nmy-web\n") {

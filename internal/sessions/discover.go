@@ -16,7 +16,7 @@ import (
 	"github.com/FinleyGe/delta-mux/internal/store"
 )
 
-// Paths locates the local session metadata files for agy, claude, and codex.
+// Paths locates the local session metadata files for agy, claude, codex, and omp.
 // Leaving fields empty uses DefaultPaths() when calling DiscoverForMountDirs.
 type Paths struct {
 	AgyHistoryPath     string
@@ -26,11 +26,22 @@ type Paths struct {
 	CodexSessionsDir   string
 	CodexIndexPath     string
 	CodexHistoryPath   string
+	OmpSessionsDir     string
 }
 
 // DefaultPaths returns the standard per-user session storage paths under $HOME.
 func DefaultPaths() Paths {
 	home, _ := os.UserHomeDir()
+	ompAgentDir := filepath.Join(home, ".omp", "agent")
+	if envDir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); envDir != "" {
+		if envDir == "~" {
+			ompAgentDir = home
+		} else if strings.HasPrefix(envDir, "~/") {
+			ompAgentDir = filepath.Join(home, envDir[2:])
+		} else {
+			ompAgentDir = envDir
+		}
+	}
 	return Paths{
 		AgyHistoryPath: filepath.Join(home, ".gemini", "antigravity-cli", "history.jsonl"),
 		AgyBrainDir:    filepath.Join(home, ".gemini", "antigravity-cli", "brain"),
@@ -43,6 +54,7 @@ func DefaultPaths() Paths {
 		CodexSessionsDir:  filepath.Join(home, ".codex", "sessions"),
 		CodexIndexPath:    filepath.Join(home, ".codex", "session_index.jsonl"),
 		CodexHistoryPath:  filepath.Join(home, ".codex", "history.jsonl"),
+		OmpSessionsDir:    filepath.Join(ompAgentDir, "sessions"),
 	}
 }
 
@@ -53,7 +65,8 @@ func (p Paths) isZero() bool {
 		p.ClaudeProjectsDir == "" &&
 		p.CodexSessionsDir == "" &&
 		p.CodexIndexPath == "" &&
-		p.CodexHistoryPath == ""
+		p.CodexHistoryPath == "" &&
+		p.OmpSessionsDir == ""
 }
 
 // CanonicalDir cleans dir and resolves symlinks when the directory exists.
@@ -160,7 +173,7 @@ func isSameOrSubdir(path, root string) bool {
 	return strings.HasPrefix(path, root)
 }
 
-// DiscoverForMountDirs scans local agy, claude, and codex session metadata once for all
+// DiscoverForMountDirs scans local agy, claude, codex, and omp session metadata once for all
 // supplied mountDirs and returns discovered sessions grouped by cleaned active mount dir.
 func DiscoverForMountDirs(paths Paths, mountDirs []string) map[string][]store.AgentSession {
 	if paths.isZero() {
@@ -186,6 +199,9 @@ func DiscoverForMountDirs(paths Paths, mountDirs []string) map[string][]store.Ag
 		appendSess(s)
 	}
 	for _, s := range discoverCodexSessions(paths, dirSet) {
+		appendSess(s)
+	}
+	for _, s := range discoverOmpSessions(paths, dirSet) {
 		appendSess(s)
 	}
 
@@ -907,6 +923,190 @@ func extractCodexRolloutUserTitle(path string) string {
 		}
 	}
 	return ""
+}
+
+// --- omp discovery ---
+
+func discoverOmpSessions(paths Paths, dirSet map[string]string) []store.AgentSession {
+	if paths.OmpSessionsDir == "" {
+		return nil
+	}
+	projDirs, err := os.ReadDir(paths.OmpSessionsDir)
+	if err != nil {
+		return nil
+	}
+	var out []store.AgentSession
+	for _, proj := range projDirs {
+		if !proj.IsDir() {
+			continue
+		}
+		projPath := filepath.Join(paths.OmpSessionsDir, proj.Name())
+		entries, err := os.ReadDir(projPath)
+		if err != nil {
+			continue
+		}
+		// Only scan direct *.jsonl session files; nested subdirs hold subagent transcripts.
+		for _, de := range entries {
+			if de.IsDir() || strings.HasPrefix(de.Name(), ".") || !strings.HasSuffix(de.Name(), ".jsonl") {
+				continue
+			}
+			if sess, ok := parseOmpSessionFile(filepath.Join(projPath, de.Name()), de, dirSet); ok {
+				out = append(out, sess)
+			}
+		}
+	}
+	return out
+}
+
+func parseOmpSessionFile(fp string, de fs.DirEntry, dirSet map[string]string) (store.AgentSession, bool) {
+	f, err := os.Open(fp)
+	if err != nil {
+		return store.AgentSession{}, false
+	}
+	defer f.Close()
+
+	var (
+		sessionID         string
+		cwd               string
+		headerTitle       string
+		latestTitleChange string
+		sessionInfoName   string
+		firstUserTitle    string
+		createdAt         time.Time
+		titleUpdatedAt    time.Time
+		sawSession        bool
+	)
+
+	type ompRow struct {
+		Type      string          `json:"type"`
+		ID        string          `json:"id"`
+		CWD       string          `json:"cwd"`
+		Title     string          `json:"title"`
+		Name      string          `json:"name"`
+		Timestamp string          `json:"timestamp"`
+		UpdatedAt string          `json:"updatedAt"`
+		Message   json.RawMessage `json:"message"`
+	}
+
+	sc := newLineScanner(f)
+	linesRead := 0
+	for ; linesRead < 4 && sc.Scan(); linesRead++ {
+		var row ompRow
+		if err := json.Unmarshal(sc.Bytes(), &row); err != nil {
+			continue
+		}
+		switch row.Type {
+		case "title":
+			if t := strings.TrimSpace(row.Title); t != "" {
+				headerTitle = t
+			}
+			if row.UpdatedAt != "" {
+				if t, pErr := time.Parse(time.RFC3339Nano, row.UpdatedAt); pErr == nil {
+					titleUpdatedAt = t.UTC()
+				}
+			}
+		case "session":
+			sawSession = true
+			if id := strings.TrimSpace(row.ID); id != "" {
+				sessionID = id
+			}
+			if c := strings.TrimSpace(row.CWD); c != "" {
+				cwd = c
+			}
+			if headerTitle == "" {
+				if t := strings.TrimSpace(row.Title); t != "" {
+					headerTitle = t
+				}
+			}
+			if row.Timestamp != "" {
+				if t, pErr := time.Parse(time.RFC3339Nano, row.Timestamp); pErr == nil {
+					createdAt = t.UTC()
+				}
+			}
+		}
+		if sawSession {
+			linesRead++
+			break
+		}
+	}
+
+	mountDir, matched := MatchMountDir(cwd, dirSet)
+	if !matched {
+		return store.AgentSession{}, false
+	}
+
+	if headerTitle == "" {
+		for ; linesRead < 64 && sc.Scan(); linesRead++ {
+			var row ompRow
+			if err := json.Unmarshal(sc.Bytes(), &row); err != nil {
+				continue
+			}
+			switch row.Type {
+			case "title_change":
+				if t := strings.TrimSpace(row.Title); t != "" {
+					latestTitleChange = t
+				}
+			case "session_info":
+				if n := strings.TrimSpace(row.Name); n != "" {
+					sessionInfoName = n
+				}
+			case "message":
+				if firstUserTitle == "" && len(row.Message) > 0 {
+					var msgHeader struct {
+						Role string `json:"role"`
+					}
+					if json.Unmarshal(row.Message, &msgHeader) == nil && msgHeader.Role == "user" {
+						if txt := extractClaudeMessageText(row.Message); txt != "" {
+							firstUserTitle = txt
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if sessionID == "" {
+		base := strings.TrimSuffix(de.Name(), ".jsonl")
+		if idx := strings.LastIndexByte(base, '_'); idx >= 0 {
+			base = base[idx+1:]
+		}
+		sessionID = strings.TrimSpace(base)
+		if sessionID == "" {
+			return store.AgentSession{}, false
+		}
+	}
+
+	var updatedAt time.Time
+	if info, err := de.Info(); err == nil {
+		updatedAt = info.ModTime().UTC()
+	}
+	if !titleUpdatedAt.IsZero() && titleUpdatedAt.After(updatedAt) {
+		updatedAt = titleUpdatedAt
+	}
+	if createdAt.IsZero() {
+		createdAt = updatedAt
+	}
+
+	title := headerTitle
+	if title == "" {
+		title = latestTitleChange
+	}
+	if title == "" {
+		title = sessionInfoName
+	}
+	if title == "" {
+		title = firstUserTitle
+	}
+
+	return store.AgentSession{
+		ID:        sessionID,
+		Agent:     "omp",
+		Title:     CleanTitle(title),
+		MountDir:  mountDir,
+		CreatedAt: createdAt,
+		UpdatedAt: updatedAt,
+		Source:    "omp",
+	}, true
 }
 
 func newLineScanner(r io.Reader) *bufio.Scanner {

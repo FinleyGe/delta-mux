@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/FinleyGe/delta-mux)](https://github.com/FinleyGe/delta-mux/releases)
 [![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 
-轻量级 **Bubbletea TUI + Zellij** [Delta](https://delta.dev) Worktree 管理器 —— 为在终端里并行运行多个 Coding Agent（`agy`、`claude`、`codex` 或原生 shell）打造，支持独立时间线与多仓库联合开发。
+轻量级 **Bubbletea TUI + Zellij** [Delta](https://delta.dev) Worktree 管理器 —— 为在终端里并行运行多个 Coding Agent（`agy`、`claude`、`codex`、`omp` 或原生 shell）打造，支持独立时间线与多仓库联合开发。
 
 ![delta-mux demo](docs/demo.gif)
 
@@ -15,10 +15,10 @@
 ## 核心特性
 
 - **1 条目 = 1 独立 Delta Worktree**：无论是根工作区还是 Fork 出来的子任务（`delta thread fork --subthread`，绝不使用 `--shared-worktrees`），每个条目都拥有独立的时间线与本地挂载目录，并行开发互不串改。
-- **零记忆成本的多项目（Multi-Repo）Worktree**：一个任务可以同时挂载多个仓库（创建时 `n` 多选，或随时按 `P` 动态挂载/卸载）。在 Tab 内直接 `cd <仓库名>` 即可秒切目录（Tab 级 `CDPATH`）；直接运行 `agy` / `claude` / `codex` 会通过 shim 自动为其余挂载仓库注入 `--add-dir`（增删仓库实时生效）；也可以在 TUI 中按 `P` → `Enter` 直接在目标项目目录中打开分屏 Pane。
-- **多会话 Agent 恢复（`agy`、`claude`、`codex` + 自定义预设）**：在工作区 Tab 内再次直接运行 `agy` / `claude` / `codex`，或在 TUI 中重新打开已关闭的 Tab / 按 `R`，均可从当前挂载工作区的历史对话列表中选择恢复或开启新对话。支持通过 `resume_policy`（`"ask"` / `"last"` / `"new"`）和 `[presets.<name>].resume_command` 自定义扩展。
+- **零记忆成本的多项目（Multi-Repo）Worktree**：一个任务可以同时挂载多个仓库（创建时 `n` 多选，或随时按 `P` 动态挂载/卸载）。在 Tab 内直接 `cd <仓库名>` 即可秒切目录（Tab 级 `CDPATH`）；直接运行 `agy` / `claude` / `codex` / `omp` 会通过 shim 自动为其余挂载仓库注入 `--add-dir`（增删仓库实时生效）；也可以在 TUI 中按 `P` → `Enter` 直接在目标项目目录中打开分屏 Pane。
+- **多会话 Agent 恢复（`agy`、`claude`、`codex`、`omp` + 自定义预设）**：在工作区 Tab 内再次直接运行 `agy` / `claude` / `codex` / `omp`，或在 TUI 中重新打开已关闭的 Tab / 按 `R`，均可从当前挂载工作区的历史对话列表中选择恢复或开启新对话。支持通过 `resume_policy`（`"ask"` / `"last"` / `"new"`）和 `[presets.<name>].resume_command` 自定义扩展。
 - **类 Delta 分层可折叠侧边栏**：支持按 **Tag**（`Feat`、`Perf`、`Untagged`）或 **Repo** 分组（`g` 切换），支持分层级导航（`j/k` 同级移动，`h/l` 进入/返回父子层级）、实时多仓库 Git 变更状态以及模糊搜索（`/`）。
-- **可配置的 Agent 预设与自动 Fork Handoff**：在 `~/.config/delta-mux/config.toml` 中自定义启动预设（`agy`、`claude`、`codex`、`shell` 或任意脚本）及仓库级默认配置。Fork 子工作区时自动生成 `handoff.md`（包含父线程摘要、`git diff --stat` 与子任务提示词），并通过 `$WT_HANDOFF_FILE` 传递给 Agent。
+- **可配置的 Agent 预设与自动 Fork Handoff**：在 `~/.config/delta-mux/config.toml` 中自定义启动预设（`agy`、`claude`、`codex`、`omp`、`shell` 或任意脚本）及仓库级默认配置。Fork 子工作区时自动生成 `handoff.md`（包含父线程摘要、`git diff --stat` 与子任务提示词），并通过 `$WT_HANDOFF_FILE` 传递给 Agent。
 - **合并前彩色 Diff 预览与冲突自动交接**：按 `d` 在 TUI 内直接预览 `delta worktree diff --merge` 彩色差异；按 `m` 合并回父工作区，若出现冲突会自动将现成的冲突解决提示词复制到剪贴板（`pbcopy`）并跳转到父工作区 Tab。
 - **安全归档与卸载（绝不删历史）**：按 `a` 归档时自动关闭 Zellij Tab、优雅卸载挂载（发送 `SIGTERM` 确保本地变更先上传同步），并归档 Delta 线程，完整保留历史记录，随时可用 `u` 恢复。
 
@@ -100,10 +100,10 @@ delta-mux
 
 你也可以随时在任意终端窗格中直接运行 `delta-mux` 打开工作区管理 TUI。
 
-如果你在终端里运行 `agy`、`claude`、`codex` 或各类编辑器，建议在自己的 `~/.config/zellij/config.kdl` 中将 Zellij 默认模式设为 **locked**，避免 Zellij 自身的 `Ctrl+p/o/b/t` 快捷键和 Agent/编辑器冲突（需要切 Tab、分屏或滚动时，随时按 Zellij 默认的 `Ctrl+g` 在 `locked` 和 `normal` 模式之间切换）：
+如果你在终端里运行 `agy`、`claude`、`codex`、`omp` 或各类编辑器，建议在自己的 `~/.config/zellij/config.kdl` 中将 Zellij 默认模式设为 **locked**，避免 Zellij 自身的 `Ctrl+p/o/b/t` 快捷键和 Agent/编辑器冲突（需要切 Tab、分屏或滚动时，随时按 Zellij 默认的 `Ctrl+g` 在 `locked` 和 `normal` 模式之间切换）：
 
 ```kdl
-// 避免 Ctrl+p/o/b/t 与 Coding Agent（agy / claude / codex）快捷键冲突
+// 避免 Ctrl+p/o/b/t 与 Coding Agent（agy / claude / codex / omp）快捷键冲突
 // 随时按 Zellij 默认的 Ctrl+g 在 locked 与 normal 模式之间切换
 // 注：delta-mux 启动时会自动注入悬浮窗呼出快捷键（默认 Ctrl \）
 default_mode "locked"
@@ -188,6 +188,12 @@ description = "OpenAI Codex CLI"
 command = "codex"
 fork_command = 'codex "Read $WT_HANDOFF_FILE and continue the subtask described there."'
 resume_command = "codex resume $WT_SESSION_ID"
+
+[presets.omp]
+description = "Oh My Pi CLI"
+command = "omp"
+fork_command = 'omp "Read $WT_HANDOFF_FILE and continue the subtask described there."'
+resume_command = "omp -r $WT_SESSION_ID"
 
 [presets.shell]
 description = "Interactive Login Shell"

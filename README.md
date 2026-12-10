@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 [![Release](https://img.shields.io/github/v/release/FinleyGe/delta-mux)](https://github.com/FinleyGe/delta-mux/releases)
 [![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 
-A lightweight **Bubbletea TUI + Zellij** worktree manager for [Delta](https://delta.dev) — built for running parallel coding agents (`agy`, `claude`, `codex`, or your shell) in isolated, multi-repo worktrees.
+A lightweight **Bubbletea TUI + Zellij** worktree manager for [Delta](https://delta.dev) — built for running parallel coding agents (`agy`, `claude`, `codex`, `omp`, or your shell) in isolated, multi-repo worktrees.
 
 ![delta-mux demo](docs/demo.gif)
 
@@ -15,10 +15,10 @@ Inspired by Delta's threads sidebar, with one strict rule: **every sidebar item 
 ## Features
 
 - **1 Item = 1 Isolated Delta Worktree**: Root worktrees and forked subtrees (`delta thread fork --subthread`, never `--shared-worktrees`) each get their own isolated timeline and mounted checkout.
-- **Multi-Project Worktrees with Zero Memorization**: Attach multiple repositories to a single thread (in `n` or `P`). Inside any tab, jump between mounted repos with plain `cd <repo>` (tab-local `CDPATH`), run `agy` / `claude` / `codex` directly to auto-inject `--add-dir` for all other attached repos (live-updated on attach/detach), or press `P` → `Enter` in the TUI to open a tiled Zellij pane directly in that project.
-- **Multi-Session Agent Resume (`agy`, `claude`, `codex` + custom presets)**: Re-running bare `agy`, `claude`, or `codex` inside a worktree tab — or reopening a closed tab / pressing `R` in the TUI — lets you pick from previous conversations created in the current mounted worktree (or start a fresh one). Configurable via `resume_policy` (`"ask"` / `"last"` / `"new"`) and `[presets.<name>].resume_command`.
+- **Multi-Project Worktrees with Zero Memorization**: Attach multiple repositories to a single thread (in `n` or `P`). Inside any tab, jump between mounted repos with plain `cd <repo>` (tab-local `CDPATH`), run `agy` / `claude` / `codex` / `omp` directly to auto-inject `--add-dir` for all other attached repos (live-updated on attach/detach), or press `P` → `Enter` in the TUI to open a tiled Zellij pane directly in that project.
+- **Multi-Session Agent Resume (`agy`, `claude`, `codex`, `omp` + custom presets)**: Re-running bare `agy`, `claude`, `codex`, or `omp` inside a worktree tab — or reopening a closed tab / pressing `R` in the TUI — lets you pick from previous conversations created in the current mounted worktree (or start a fresh one). Configurable via `resume_policy` (`"ask"` / `"last"` / `"new"`) and `[presets.<name>].resume_command`.
 - **Hierarchical Collapsible Tree Sidebar**: Grouped by **Tag** (`Feat`, `Perf`, `Untagged`) or **Repo** (toggle with `g`), with parent → child hierarchy navigation (`j/k` within the current level, `h/l` across parent/child levels), live multi-repo git dirty indicators, and fuzzy filtering (`/`).
-- **Configurable Agent Presets & Auto Fork Handoff**: Define presets (`agy`, `claude`, `codex`, `shell`, or custom scripts) and per-repo defaults in `~/.config/delta-mux/config.toml`. Forking automatically generates a `handoff.md` (parent thread summary + `git diff --stat` + subtask prompt) exposed via `$WT_HANDOFF_FILE`.
+- **Configurable Agent Presets & Auto Fork Handoff**: Define presets (`agy`, `claude`, `codex`, `omp`, `shell`, or custom scripts) and per-repo defaults in `~/.config/delta-mux/config.toml`. Forking automatically generates a `handoff.md` (parent thread summary + `git diff --stat` + subtask prompt) exposed via `$WT_HANDOFF_FILE`.
 - **Diff Preview & Merge with Conflict Handoff**: Preview merges with `delta worktree diff --merge` inside a scrollable colored diff viewer (`d`), merge into parent (`m`), and on conflicts automatically copy a ready-to-paste conflict resolution prompt to your clipboard (`pbcopy`) and jump straight to the parent tab.
 - **Safe Archive & Unmount (No Delete)**: Archiving (`a`) closes the Zellij tab, gracefully unmounts (`SIGTERM` so pending edits upload), and archives the Delta thread while preserving full history.
 
@@ -100,10 +100,10 @@ delta-mux
 
 Inside any pane, you can also run `delta-mux` directly to open the worktree manager TUI.
 
-If you run coding agents (`agy`, `claude`, `codex`) or terminal editors that use `Ctrl+p`, `Ctrl+o`, `Ctrl+b`, or `Ctrl+t`, we recommend enabling Zellij's **locked mode** by default in `~/.config/zellij/config.kdl` (press Zellij's default `Ctrl+g` anytime to toggle between `locked` and `normal` mode):
+If you run coding agents (`agy`, `claude`, `codex`, `omp`) or terminal editors that use `Ctrl+p`, `Ctrl+o`, `Ctrl+b`, or `Ctrl+t`, we recommend enabling Zellij's **locked mode** by default in `~/.config/zellij/config.kdl` (press Zellij's default `Ctrl+g` anytime to toggle between `locked` and `normal` mode):
 
 ```kdl
-// Avoid Ctrl+p/o/b/t shortcut conflicts with coding agents (agy / claude / codex).
+// Avoid Ctrl+p/o/b/t shortcut conflicts with coding agents (agy / claude / codex / omp).
 // Press Ctrl+g (Zellij default) to toggle between locked and normal mode.
 // Note: delta-mux automatically injects the floating TUI hotkey (default: Ctrl \) on startup.
 default_mode "locked"
@@ -188,6 +188,12 @@ description = "OpenAI Codex CLI"
 command = "codex"
 fork_command = 'codex "Read $WT_HANDOFF_FILE and continue the subtask described there."'
 resume_command = "codex resume $WT_SESSION_ID"
+
+[presets.omp]
+description = "Oh My Pi CLI"
+command = "omp"
+fork_command = 'omp "Read $WT_HANDOFF_FILE and continue the subtask described there."'
+resume_command = "omp -r $WT_SESSION_ID"
 
 [presets.shell]
 description = "Interactive Login Shell"

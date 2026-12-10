@@ -346,6 +346,12 @@ func DefaultConfig() Config {
 				ForkCommand:   `codex "Read $WT_HANDOFF_FILE and continue the subtask described there."`,
 				ResumeCommand: "codex resume $WT_SESSION_ID",
 			},
+			"omp": {
+				Description:   "Oh My Pi CLI",
+				Command:       "omp",
+				ForkCommand:   `omp "Read $WT_HANDOFF_FILE and continue the subtask described there."`,
+				ResumeCommand: "omp -r $WT_SESSION_ID",
+			},
 			"shell": {
 				Description: "Interactive Login Shell",
 				Command:     "",
@@ -443,7 +449,7 @@ func shellSingleQuote(s string) string {
 }
 
 // ResolveResumeCommand builds the shell command to resume sessionID for agent.
-// Precedence: [presets.<agent>].resume_command -> matching [presets.<nodePreset>].resume_command -> built-in default for agy/claude/codex.
+// Precedence: [presets.<agent>].resume_command -> matching [presets.<nodePreset>].resume_command -> built-in default for agy/claude/codex/omp.
 func (c Config) ResolveResumeCommand(agent, nodePreset, sessionID string) (string, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
@@ -473,6 +479,8 @@ func (c Config) ResolveResumeCommand(agent, nodePreset, sessionID string) (strin
 			tmpl = "claude -r $WT_SESSION_ID"
 		case "codex":
 			tmpl = "codex resume $WT_SESSION_ID"
+		case "omp":
+			tmpl = "omp -r $WT_SESSION_ID"
 		default:
 			if agent == "" {
 				agent = nodePreset
@@ -576,6 +584,12 @@ description = "OpenAI Codex CLI"
 command = "codex"
 fork_command = 'codex "Read $WT_HANDOFF_FILE and continue the subtask described there."'
 resume_command = "codex resume $WT_SESSION_ID"
+
+[presets.omp]
+description = "Oh My Pi CLI"
+command = "omp"
+fork_command = 'omp "Read $WT_HANDOFF_FILE and continue the subtask described there."'
+resume_command = "omp -r $WT_SESSION_ID"
 
 [presets.shell]
 description = "Interactive Login Shell"

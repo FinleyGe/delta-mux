@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,6 +99,47 @@ func TestDiscoverAllAgentsAndMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// 4. omp ~/.omp/agent/sessions/<encoded-cwd>/<ts>_<uuid>.jsonl
+	ompSessionsRoot := filepath.Join(tmp, "omp", "sessions")
+	ompDirA := filepath.Join(ompSessionsRoot, "--"+strings.TrimPrefix(strings.ReplaceAll(mountA, "/", "-"), "-")+"--")
+	ompDirB := filepath.Join(ompSessionsRoot, "-mounts-repo-b")
+	ompSubagentDir := filepath.Join(ompDirA, "2026-12-09T09-50-00-000Z_01a2-omp-1")
+	for _, d := range []string{ompDirA, ompDirB, ompSubagentDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tOmpUpdated := time.Date(2026, 12, 9, 9, 55, 0, 0, time.UTC)
+	ompFile1 := filepath.Join(ompDirA, "2026-12-09T09-50-00-000Z_01a2-omp-1.jsonl")
+	ompContent1 := "" +
+		mustJSON(t, map[string]any{"type": "title", "v": 1, "title": "Implement omp native support", "updatedAt": tOmpUpdated.Format(time.RFC3339)}) + "\n" +
+		mustJSON(t, map[string]any{"type": "session", "version": 3, "id": "01a2-omp-1", "timestamp": "2026-12-09T09:50:00Z", "cwd": mountA}) + "\n"
+	if err := os.WriteFile(ompFile1, []byte(ompContent1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(ompFile1, tOmpUpdated.Add(-time.Minute), tOmpUpdated.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	ompFile2 := filepath.Join(ompDirB, "2026-12-09T09-52-00-000Z_01a2-omp-2.jsonl")
+	ompContent2 := "" +
+		mustJSON(t, map[string]any{"type": "title", "v": 1, "title": ""}) + "\n" +
+		mustJSON(t, map[string]any{"type": "session", "version": 3, "id": "01a2-omp-2", "timestamp": "2026-12-09T09:52:00Z", "cwd": mountB}) + "\n" +
+		mustJSON(t, map[string]any{"type": "message", "message": map[string]any{"role": "user", "content": []map[string]any{{"type": "text", "text": "Check omp multi-repo"}}}}) + "\n"
+	if err := os.WriteFile(ompFile2, []byte(ompContent2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Nested subagent transcript, dotfile lock, and stale mount must be ignored.
+	if err := os.WriteFile(filepath.Join(ompSubagentDir, "SubAgent.jsonl"), []byte(ompContent1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ompDirA, ".hidden.jsonl"), []byte(ompContent1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ompStale := filepath.Join(ompDirA, "2026-12-09T09-53-00-000Z_01a2-omp-stale.jsonl")
+	if err := os.WriteFile(ompStale, []byte(mustJSON(t, map[string]any{"type": "session", "version": 3, "id": "01a2-omp-stale", "cwd": staleMount})+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	paths := Paths{
 		AgyHistoryPath:     agyHistory,
 		AgyBrainDir:        brainDir,
@@ -105,6 +147,7 @@ func TestDiscoverAllAgentsAndMerge(t *testing.T) {
 		ClaudeProjectsDir:  claudeProjects,
 		CodexSessionsDir:   filepath.Join(tmp, "codex", "sessions"),
 		CodexIndexPath:     codexIndex,
+		OmpSessionsDir:     ompSessionsRoot,
 	}
 
 	discovered := DiscoverForMountDirs(paths, []string{mountA, mountB})
@@ -120,8 +163,8 @@ func TestDiscoverAllAgentsAndMerge(t *testing.T) {
 	}
 
 	merged := MergeSessions(recorded, flat, []string{mountA, mountB}, "", "")
-	if len(merged) != 5 {
-		t.Fatalf("expected 5 active sessions (2 agy, 1 claude, 1 codex, 1 custom), got %d: %+v", len(merged), merged)
+	if len(merged) != 7 {
+		t.Fatalf("expected 7 active sessions (2 agy, 1 claude, 1 codex, 2 omp, 1 custom), got %d: %+v", len(merged), merged)
 	}
 
 	byID := make(map[string]store.AgentSession)
@@ -133,6 +176,9 @@ func TestDiscoverAllAgentsAndMerge(t *testing.T) {
 	}
 	if _, ok := byID["stale-rec"]; ok {
 		t.Fatal("stale recorded session should have been filtered out")
+	}
+	if _, ok := byID["01a2-omp-stale"]; ok {
+		t.Fatal("stale omp session should have been filtered out")
 	}
 	if got := byID["agy-conv-1"]; got.Title != "Fix oauth callback" || !got.UpdatedAt.Equal(tAgy2) {
 		t.Fatalf("unexpected agy-conv-1: %+v", got)
@@ -146,6 +192,12 @@ func TestDiscoverAllAgentsAndMerge(t *testing.T) {
 	if got := byID["01a0-codex-1"]; got.Agent != "codex" || got.Title != "Optimize SQLite query" || got.MountDir != mountB {
 		t.Fatalf("unexpected codex session: %+v", got)
 	}
+	if got := byID["01a2-omp-1"]; got.Agent != "omp" || got.Title != "Implement omp native support" || got.MountDir != mountA || !got.UpdatedAt.Equal(tOmpUpdated) {
+		t.Fatalf("unexpected omp-1 session: %+v", got)
+	}
+	if got := byID["01a2-omp-2"]; got.Agent != "omp" || got.Title != "Check omp multi-repo" || got.MountDir != mountB {
+		t.Fatalf("unexpected omp-2 session: %+v", got)
+	}
 
 	// Filter by agent + subdir cwd inside mountB.
 	subB := filepath.Join(mountB, "pkg", "sub")
@@ -155,6 +207,20 @@ func TestDiscoverAllAgentsAndMerge(t *testing.T) {
 	codexOnly := MergeSessions(recorded, flat, []string{mountA, mountB}, "codex", subB)
 	if len(codexOnly) != 1 || codexOnly[0].ID != "01a0-codex-1" {
 		t.Fatalf("expected 1 codex session for subdir of mountB, got %+v", codexOnly)
+	}
+	ompOnly := MergeSessions(recorded, flat, []string{mountA, mountB}, "omp", "")
+	if len(ompOnly) != 2 {
+		t.Fatalf("expected 2 omp sessions, got %+v", ompOnly)
+	}
+}
+
+func TestDefaultPathsOmpEnvOverride(t *testing.T) {
+	customDir := filepath.Join(t.TempDir(), "custom-omp-agent")
+	t.Setenv("PI_CODING_AGENT_DIR", customDir)
+	p := DefaultPaths()
+	want := filepath.Join(customDir, "sessions")
+	if p.OmpSessionsDir != want {
+		t.Fatalf("OmpSessionsDir = %q, want %q", p.OmpSessionsDir, want)
 	}
 }
 
