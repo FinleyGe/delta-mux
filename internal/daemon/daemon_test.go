@@ -1354,3 +1354,189 @@ esac
 		t.Fatalf("daemon exited with error: %v", err)
 	}
 }
+
+func TestMergeDetectsBrokenLineageAndSilentSkip(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	modeFile := filepath.Join(tmp, "mode")
+	callLog := filepath.Join(tmp, "calls.log")
+	mergedMarker := filepath.Join(tmp, "worktree_merged")
+	parentMount := filepath.Join(tmp, "mnt-parent")
+	childMount := filepath.Join(tmp, "mnt-child")
+	for _, dir := range []string{parentMount, childMount} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bin := filepath.Join(tmp, "delta")
+	script := `#!/bin/sh
+set -eu
+if [ "${1:-}" = "--json" ]; then
+  shift
+fi
+echo "$*" >> "` + callLog + `"
+MODE=$(cat "` + modeFile + `" 2>/dev/null || echo "uptodate")
+case "$1 $2" in
+  "worktree diff")
+    case "$MODE" in
+      lineage)
+        echo '{"error":{"code":"worktree_merge_failed","message":"timeline TimelineId(a.1) and timeline TimelineId(b.2) have no common lineage","retryable":false}}' >&2
+        exit 1
+        ;;
+      fallback)
+        if [ -f "` + mergedMarker + `" ]; then
+          printf '%s\n' '{"operation":"diffed","source":"wt#t=2","destination":"wt#t=1","destination_version":"ver.2","files":[],"patch":"","conflicting_paths":[]}'
+        else
+          printf '%s\n' '{"operation":"diffed","source":"wt#t=2","destination":"wt#t=1","destination_version":"ver.1","files":[{"path":"ui.go","renamed_from":null,"status":"modified","content":{"kind":"text","added":3,"deleted":1}}],"patch":"diff --git a/ui.go b/ui.go\n+ui","conflicting_paths":[]}'
+        fi
+        ;;
+      stuck)
+        printf '%s\n' '{"operation":"diffed","source":"wt#t=2","destination":"wt#t=1","destination_version":"ver.1","files":[{"path":"ui.go","renamed_from":null,"status":"modified","content":{"kind":"text","added":3,"deleted":1}}],"patch":"diff --git a/ui.go b/ui.go\n+ui","conflicting_paths":[]}'
+        ;;
+      uptodate)
+        printf '%s\n' '{"operation":"diffed","source":"wt#t=2","destination":"wt#t=1","destination_version":"ver.2","files":[],"patch":"","conflicting_paths":[]}'
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+    ;;
+  "worktree merge")
+    if [ "$MODE" = "fallback" ]; then
+      touch "` + mergedMarker + `"
+      echo '{"operation":"merged","merged_version":"ver.2"}'
+    else
+      echo '{"operation":"merged"}'
+    fi
+    ;;
+  "thread merge")
+    echo '{"operation":"merged"}'
+    ;;
+  "thread mount")
+    THREAD="$3"
+    OWNER="$5"
+    trap 'exit 0' TERM INT
+    echo '{"operation":"mounted","thread_id":"'"$THREAD"'","owner":"'"$OWNER"'","directory":"` + parentMount + `","worktrees":[{"reference":"wt-1#t=1","name":"delta-mux","directory":"` + parentMount + `","state":"active"}]}'
+    while true; do sleep 1; done
+    ;;
+  *)
+    echo '{"error":{"code":"unknown","message":"unexpected: '"$*"'"}}'
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := st.Upsert(store.WorktreeNode{
+		ID:          "wt_parent",
+		Name:        "parent",
+		RepoName:    "delta-mux",
+		ThreadID:    "th_parent",
+		WorktreeRef: "wt-1#t=1",
+		Worktrees: []store.AttachedWorktree{
+			{RepoName: "delta-mux", WorktreeRef: "wt-1#t=1", MountDir: parentMount},
+		},
+		TabName: "delta-mux/parent",
+		Preset:  "shell",
+		Source:  "local",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := st.Upsert(store.WorktreeNode{
+		ID:          "wt_child",
+		ParentID:    parent.ID,
+		Name:        "child",
+		RepoName:    "delta-mux",
+		ThreadID:    "th_child",
+		WorktreeRef: "wt-1#t=2",
+		MountDir:    childMount,
+		Worktrees: []store.AttachedWorktree{
+			{RepoName: "delta-mux", WorktreeRef: "wt-1#t=2", MountDir: childMount},
+		},
+		TabName: "delta-mux/child",
+		Preset:  "shell",
+		Source:  "local",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dc, err := delta.NewClient(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer("test", st, config.DefaultConfig(), dc, newFakeMux())
+	defer srv.stopAllMounts()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	resetCase := func(mode string) {
+		t.Helper()
+		_ = os.Remove(mergedMarker)
+		if err := os.WriteFile(callLog, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(modeFile, []byte(mode), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Broken lineage fails before `thread merge` and mentions child checkout path.
+	resetCase("lineage")
+	if _, err := srv.mergeWorktree(ctx, child.ID); err == nil {
+		t.Fatal("expected broken lineage error, got nil")
+	} else if !strings.Contains(err.Error(), "no common lineage") ||
+		!strings.Contains(err.Error(), "nothing was merged") ||
+		!strings.Contains(err.Error(), childMount) {
+		t.Fatalf("unexpected broken lineage error: %v", err)
+	}
+	callsRaw, _ := os.ReadFile(callLog)
+	if strings.Contains(string(callsRaw), "thread merge") {
+		t.Fatalf("expected thread merge not to run on broken lineage, calls=%q", string(callsRaw))
+	}
+
+	// 2. Silent skip by `thread merge` is detected and recovered via `worktree merge` fallback.
+	resetCase("fallback")
+	resp, err := srv.mergeWorktree(ctx, child.ID)
+	if err != nil {
+		t.Fatalf("expected fallback merge to succeed, got %v", err)
+	}
+	if !resp.Merged || !strings.Contains(resp.Notice, "fallback") {
+		t.Fatalf("unexpected fallback merge response: %+v", resp)
+	}
+	callsRaw, _ = os.ReadFile(callLog)
+	if !strings.Contains(string(callsRaw), "thread merge") || !strings.Contains(string(callsRaw), "worktree merge") {
+		t.Fatalf("expected both thread merge and worktree merge calls, calls=%q", string(callsRaw))
+	}
+
+	// 3. Silent skip where fallback also leaves parent timeline unchanged fails loudly instead of false-positive.
+	resetCase("stuck")
+	if _, err := srv.mergeWorktree(ctx, child.ID); err == nil {
+		t.Fatal("expected error when parent timeline remains unchanged, got nil")
+	} else if !strings.Contains(err.Error(), "parent timeline unchanged") || !strings.Contains(err.Error(), childMount) {
+		t.Fatalf("unexpected unchanged-parent error: %v", err)
+	}
+
+	// 4. Already up to date succeeds without invoking `worktree merge`.
+	resetCase("uptodate")
+	resp, err = srv.mergeWorktree(ctx, child.ID)
+	if err != nil {
+		t.Fatalf("expected up-to-date merge to succeed, got %v", err)
+	}
+	if !resp.Merged || !strings.Contains(resp.Notice, "Already up to date") {
+		t.Fatalf("unexpected up-to-date merge response: %+v", resp)
+	}
+	callsRaw, _ = os.ReadFile(callLog)
+	if strings.Contains(string(callsRaw), "worktree merge") {
+		t.Fatalf("expected no worktree merge fallback when already up to date, calls=%q", string(callsRaw))
+	}
+}

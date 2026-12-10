@@ -1838,7 +1838,14 @@ func (s *Server) diffWorktree(ctx context.Context, ref string) (DiffResponse, er
 	}, nil
 }
 
+type mergePairPlan struct {
+	pair    worktreeRefPair
+	preDiff delta.WorktreeDiffResult
+	changed bool
+}
+
 func (s *Server) mergeWorktree(ctx context.Context, ref string) (MergeResponse, error) {
+	mergeStart := time.Now()
 	child, ok := s.Store.Get(ref)
 	if !ok {
 		return MergeResponse{}, fmt.Errorf("worktree %q not found", ref)
@@ -1864,33 +1871,88 @@ func (s *Server) mergeWorktree(ctx context.Context, ref string) (MergeResponse, 
 	}
 	parentDir := parent.MountDir
 
+	pairs := s.matchParentChildWorktrees(ctx, child, parent)
+	if len(pairs) == 0 {
+		return MergeResponse{}, fmt.Errorf("cannot merge %q into %q: no matching attached repositories found%s", child.Name, parent.Name, formatChildMountHint(child))
+	}
+
+	// Pre-flight check: verify shared lineage and capture pre-merge diff/destination versions per repo.
+	plans := make([]mergePairPlan, 0, len(pairs))
+	anyChanges := false
+	totalPreFiles := 0
+	for _, pair := range pairs {
+		preDiff, dErr := s.Delta.WorktreeDiffMerge(ctx, pair.childRef, pair.parentRef)
+		if dErr != nil {
+			if isNoCommonLineageErr(dErr) {
+				return MergeResponse{}, fmt.Errorf("cannot merge %s into %q: Delta timelines have no common lineage (nothing was merged; %v)%s", pair.repoName, parent.Name, dErr, formatChildMountHint(child))
+			}
+			return MergeResponse{}, fmt.Errorf("pre-merge check failed for %s (nothing was merged): %w%s", pair.repoName, dErr, formatChildMountHint(child))
+		}
+		changed := hasDiffChanges(preDiff)
+		if changed {
+			anyChanges = true
+		}
+		totalPreFiles += len(preDiff.Files)
+		plans = append(plans, mergePairPlan{
+			pair:    pair,
+			preDiff: preDiff,
+			changed: changed,
+		})
+	}
+
 	res, err := s.Delta.ThreadMerge(ctx, child.ThreadID, parent.ThreadID)
 	if err != nil {
 		return MergeResponse{}, fmt.Errorf("delta thread merge: %w", err)
 	}
 
 	conflictSet := map[string]struct{}{}
-	for _, p := range extractStringList(res, "conflicting_paths") {
-		conflictSet[p] = struct{}{}
-	}
-	for _, p := range extractStringList(res, "conflicts") {
-		conflictSet[p] = struct{}{}
-	}
-	parentWTs := parent.EffectiveWorktrees()
-	multiParent := len(parentWTs) > 1
-	for _, wt := range parentWTs {
-		if wt.MountDir == "" {
-			continue
-		}
-		unmerged := runGitOutput(ctx, wt.MountDir, "--no-optional-locks", "diff", "--name-only", "--diff-filter=U")
-		for _, line := range strings.Split(unmerged, "\n") {
-			if p := strings.TrimSpace(line); p != "" {
-				if multiParent && wt.RepoName != "" {
-					conflictSet[wt.RepoName+"/"+p] = struct{}{}
-				} else {
-					conflictSet[p] = struct{}{}
-				}
+	addResultConflicts(res, "", false, conflictSet)
+	collectParentGitConflicts(ctx, parent, conflictSet)
+
+	// Verify `delta thread merge` actually applied changes; Delta can exit 0 while silently
+	// skipping repositories whose parent attachment was replaced. Fall back to `delta worktree merge`
+	// when needed, and fail loudly if the destination still shows no progress.
+	multiRepo := len(plans) > 1
+	fallbackCount := 0
+	if anyChanges {
+		var skippedRepos []string
+		for _, pl := range plans {
+			if !pl.changed {
+				continue
 			}
+			if repoHasConflict(pl.pair.repoName, pl.preDiff, conflictSet, multiRepo) {
+				continue
+			}
+			postDiff, pErr := s.Delta.WorktreeDiffMerge(ctx, pl.pair.childRef, pl.pair.parentRef)
+			if pErr != nil {
+				return MergeResponse{}, fmt.Errorf("post-merge verification failed for %s: %w%s", pl.pair.repoName, pErr, formatChildMountHint(child))
+			}
+			if !diffLooksUnchanged(pl.preDiff, postDiff) {
+				continue
+			}
+
+			log.Printf("merge %s (%s) -> %s: thread merge skipped %s (destination_version unchanged); falling back to worktree merge", child.ID, child.Name, parent.ID, pl.pair.repoName)
+			wmRes, wmErr := s.Delta.WorktreeMerge(ctx, pl.pair.childRef, pl.pair.parentRef)
+			if wmErr != nil {
+				return MergeResponse{}, fmt.Errorf("delta thread merge silently skipped %s and direct worktree merge failed: %w%s", pl.pair.repoName, wmErr, formatChildMountHint(child))
+			}
+			fallbackCount++
+			addResultConflicts(wmRes, pl.pair.repoName, multiRepo, conflictSet)
+			collectParentGitConflicts(ctx, parent, conflictSet)
+
+			if repoHasConflict(pl.pair.repoName, pl.preDiff, conflictSet, multiRepo) {
+				continue
+			}
+			verifyDiff, vErr := s.Delta.WorktreeDiffMerge(ctx, pl.pair.childRef, pl.pair.parentRef)
+			if vErr != nil {
+				return MergeResponse{}, fmt.Errorf("post-fallback merge verification failed for %s: %w%s", pl.pair.repoName, vErr, formatChildMountHint(child))
+			}
+			if diffLooksUnchanged(pl.preDiff, verifyDiff) {
+				skippedRepos = append(skippedRepos, pl.pair.repoName)
+			}
+		}
+		if len(skippedRepos) > 0 {
+			return MergeResponse{}, fmt.Errorf("merge did not apply changes for %s into %q (parent timeline unchanged; Delta silently skipped merge)%s", strings.Join(skippedRepos, ", "), parent.Name, formatChildMountHint(child))
 		}
 	}
 
@@ -1910,13 +1972,128 @@ func (s *Server) mergeWorktree(ctx context.Context, ref string) (MergeResponse, 
 		ParentTabName:  parent.TabName,
 		Conflicts:      conflicts,
 	}
-	if len(conflicts) > 0 {
+	switch {
+	case len(conflicts) > 0:
 		resp.ConflictPrompt = handoff.BuildConflictPrompt(child, parent, conflicts)
 		resp.Notice = fmt.Sprintf("Merged with %d conflict(s) written into %s", len(conflicts), parent.Name)
-	} else {
+	case !anyChanges:
+		resp.Notice = fmt.Sprintf("Already up to date — no changes to merge from %s into %s", child.Name, parent.Name)
+	case fallbackCount > 0:
+		resp.Notice = fmt.Sprintf("Cleanly merged %s into %s (via direct worktree merge fallback)", child.Name, parent.Name)
+	default:
 		resp.Notice = fmt.Sprintf("Cleanly merged %s into %s", child.Name, parent.Name)
 	}
+	log.Printf("merge %s (%s) -> %s (%s): repos=%d pre_files=%d conflicts=%d fallback=%d elapsed=%s",
+		child.ID, child.Name, parent.ID, parent.Name, len(plans), totalPreFiles, len(conflicts), fallbackCount, time.Since(mergeStart).Round(time.Millisecond))
 	return resp, nil
+}
+
+func hasDiffChanges(d delta.WorktreeDiffResult) bool {
+	return len(d.Files) > 0 || strings.TrimSpace(d.Patch) != "" || len(d.ConflictingPaths) > 0
+}
+
+func diffLooksUnchanged(pre, post delta.WorktreeDiffResult) bool {
+	if !hasDiffChanges(post) {
+		return false
+	}
+	preVer := strings.TrimSpace(pre.DestinationVersion)
+	postVer := strings.TrimSpace(post.DestinationVersion)
+	if preVer != "" && postVer != "" {
+		return preVer == postVer
+	}
+	if strings.TrimSpace(pre.Patch) != strings.TrimSpace(post.Patch) || len(pre.Files) != len(post.Files) {
+		return false
+	}
+	for i := range pre.Files {
+		if pre.Files[i].Path != post.Files[i].Path || pre.Files[i].Status != post.Files[i].Status {
+			return false
+		}
+	}
+	return true
+}
+
+func repoHasConflict(repoName string, preDiff delta.WorktreeDiffResult, conflictSet map[string]struct{}, multiRepo bool) bool {
+	if len(conflictSet) == 0 {
+		return false
+	}
+	if !multiRepo {
+		return true
+	}
+	prefix := strings.ToLower(strings.TrimSpace(repoName)) + "/"
+	if prefix != "/" {
+		for c := range conflictSet {
+			if strings.HasPrefix(strings.ToLower(c), prefix) {
+				return true
+			}
+		}
+	}
+	for _, cp := range preDiff.ConflictingPaths {
+		if _, ok := conflictSet[cp]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func addResultConflicts(res delta.GenericResult, repoName string, multiRepo bool, conflictSet map[string]struct{}) {
+	for _, key := range []string{"conflicting_paths", "conflicts"} {
+		for _, p := range extractStringList(res, key) {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if multiRepo && repoName != "" && !strings.HasPrefix(p, repoName+"/") {
+				conflictSet[repoName+"/"+p] = struct{}{}
+			} else {
+				conflictSet[p] = struct{}{}
+			}
+		}
+	}
+}
+
+func collectParentGitConflicts(ctx context.Context, parent store.WorktreeNode, conflictSet map[string]struct{}) {
+	parentWTs := parent.EffectiveWorktrees()
+	multiParent := len(parentWTs) > 1
+	for _, wt := range parentWTs {
+		if wt.MountDir == "" {
+			continue
+		}
+		unmerged := runGitOutput(ctx, wt.MountDir, "--no-optional-locks", "diff", "--name-only", "--diff-filter=U")
+		for _, line := range strings.Split(unmerged, "\n") {
+			if p := strings.TrimSpace(line); p != "" {
+				if multiParent && wt.RepoName != "" {
+					conflictSet[wt.RepoName+"/"+p] = struct{}{}
+				} else {
+					conflictSet[p] = struct{}{}
+				}
+			}
+		}
+	}
+}
+
+func formatChildMountHint(child store.WorktreeNode) string {
+	seen := make(map[string]bool)
+	var dirs []string
+	for _, wt := range child.EffectiveWorktrees() {
+		d := strings.TrimSpace(wt.MountDir)
+		if d != "" && !seen[d] {
+			seen[d] = true
+			dirs = append(dirs, d)
+		}
+	}
+	if len(dirs) == 0 {
+		if d := strings.TrimSpace(child.MountDir); d != "" {
+			dirs = append(dirs, d)
+		}
+	}
+	if len(dirs) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (child checkout: %s)", strings.Join(dirs, ", "))
+}
+
+func isNoCommonLineageErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "no common lineage")
 }
 
 func (s *Server) unmountWorktree(ctx context.Context, ref string) (ActionNodeResponse, error) {
