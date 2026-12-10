@@ -160,7 +160,7 @@ func cmdUp(args []string) error {
 	}
 	_ = config.WriteDefault(config.ConfigPath(), false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	client, err := daemon.EnsureDaemon(ctx, config.DataDir(), selfExecutable())
 	cancel()
 	if err != nil {
@@ -239,7 +239,7 @@ func cmdTUI(args []string) error {
 		}()
 	}
 
-	ctx, cancel := context.WithTimeout(sigCtx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(sigCtx, 20*time.Second)
 	client, err := daemon.EnsureDaemon(ctx, config.DataDir(), selfExecutable())
 	cancel()
 	if err != nil {
@@ -830,7 +830,7 @@ func cmdComplete(args []string, includeDesc bool) error {
 }
 
 func cmdDoctor(args []string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
 	okAll := true

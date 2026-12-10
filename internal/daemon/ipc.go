@@ -77,6 +77,9 @@ func EnsureDaemon(ctx context.Context, dataDir, binPath string) (*IPCClient, err
 	} else if pid := ReadPIDFile(store.PIDPath(dataDir)); pid > 0 && IsPIDAlive(pid) {
 		stopStaleDaemon(ctx, pid)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if strings.TrimSpace(binPath) == "" {
 		exe, err := os.Executable()
@@ -116,12 +119,14 @@ func EnsureDaemon(ctx context.Context, dataDir, binPath string) (*IPCClient, err
 	return nil, fmt.Errorf("daemon did not become healthy within 5s (see %s)", store.LogPath(dataDir))
 }
 
+const staleDaemonStopTimeout = 12 * time.Second
+
 func stopStaleDaemon(ctx context.Context, pid int) {
 	if pid <= 0 || pid == os.Getpid() {
 		return
 	}
 	_ = syscall.Kill(pid, syscall.SIGTERM)
-	deadline := time.Now().Add(2500 * time.Millisecond)
+	deadline := time.Now().Add(staleDaemonStopTimeout)
 	for time.Now().Before(deadline) {
 		if !IsPIDAlive(pid) {
 			return
