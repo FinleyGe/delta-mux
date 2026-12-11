@@ -1983,6 +1983,32 @@ func (s *Server) mergeWorktree(ctx context.Context, ref string) (MergeResponse, 
 	default:
 		resp.Notice = fmt.Sprintf("Cleanly merged %s into %s", child.Name, parent.Name)
 	}
+	if (anyChanges || len(conflicts) > 0) && child.ThreadID != "" && parent.ThreadID != "" {
+		var mergedFiles []string
+		seenFiles := map[string]struct{}{}
+		for _, pl := range plans {
+			for _, f := range pl.preDiff.Files {
+				p := strings.TrimSpace(f.Path)
+				if p == "" {
+					continue
+				}
+				if multiRepo && pl.pair.repoName != "" {
+					p = pl.pair.repoName + "/" + p
+				}
+				if _, ok := seenFiles[p]; !ok {
+					seenFiles[p] = struct{}{}
+					mergedFiles = append(mergedFiles, p)
+				}
+			}
+		}
+		sort.Strings(mergedFiles)
+		msg := handoff.BuildMergeMessage(child, parent, mergedFiles, conflicts)
+		sendCtx, sendCancel := context.WithTimeout(ctx, 10*time.Second)
+		if _, sendErr := s.Delta.ThreadSend(sendCtx, child.ThreadID, parent.ThreadID, msg); sendErr != nil {
+			log.Printf("merge %s (%s) -> %s: notify parent thread failed (non-fatal): %v", child.ID, child.Name, parent.ID, sendErr)
+		}
+		sendCancel()
+	}
 	log.Printf("merge %s (%s) -> %s (%s): repos=%d pre_files=%d conflicts=%d fallback=%d elapsed=%s",
 		child.ID, child.Name, parent.ID, parent.Name, len(plans), totalPreFiles, len(conflicts), fallbackCount, time.Since(mergeStart).Round(time.Millisecond))
 	return resp, nil

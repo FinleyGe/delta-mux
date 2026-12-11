@@ -64,6 +64,9 @@ case "$1 $2" in
   "thread merge")
     printf '%s\n' '{"operation":"merged","conflicting_paths":[]}'
     ;;
+  "thread send")
+    printf '%s\n' '{"operation":"sent"}'
+    ;;
   "thread show")
     printf '%s\n' '[{"id":"th_root_1","name":"Root","transcript":"USER: hello\nAGENT: world"}]'
     ;;

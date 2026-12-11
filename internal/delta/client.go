@@ -306,6 +306,20 @@ func (c *Client) ThreadMerge(ctx context.Context, sourceThreadID, destThreadID s
 	return decodeGenericOrEmpty(out), nil
 }
 
+// ThreadSend runs `delta --json thread send [--from <fromThreadID>] <toThreadID> <message>`.
+func (c *Client) ThreadSend(ctx context.Context, fromThreadID, toThreadID, message string) (GenericResult, error) {
+	args := []string{"thread", "send"}
+	if strings.TrimSpace(fromThreadID) != "" {
+		args = append(args, "--from", fromThreadID)
+	}
+	args = append(args, toThreadID, message)
+	out, _, err := c.runJSON(ctx, "", args...)
+	if err != nil {
+		return nil, err
+	}
+	return decodeGenericOrEmpty(out), nil
+}
+
 // ThreadArchive runs `delta --json thread archive <threadID>`.
 func (c *Client) ThreadArchive(ctx context.Context, threadID string) (GenericResult, error) {
 	out, _, err := c.runJSON(ctx, "", "thread", "archive", threadID)

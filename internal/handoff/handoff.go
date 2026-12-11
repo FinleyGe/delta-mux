@@ -161,3 +161,26 @@ func BuildConflictPrompt(child, parent store.WorktreeNode, conflicts []string) s
 	b.WriteString("\nPlease inspect the conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) in each listed file, preserve the intended changes from both worktrees cleanly, and run the relevant checks/tests to verify.")
 	return b.String()
 }
+
+// BuildMergeMessage constructs the cross-thread notice sent to the parent thread
+// after merging a forked child worktree.
+func BuildMergeMessage(child, parent store.WorktreeNode, files []string, conflicts []string) string {
+	if len(conflicts) > 0 {
+		return BuildConflictPrompt(child, parent, conflicts)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Merged forked worktree %q (%s) into %q (%s).",
+		child.Name, child.ThreadID, parent.Name, parent.ThreadID)
+	if len(files) > 0 {
+		b.WriteString("\n\nChanged files:\n")
+		const maxFiles = 30
+		for i, f := range files {
+			if i >= maxFiles {
+				fmt.Fprintf(&b, "- ... and %d more file(s)\n", len(files)-maxFiles)
+				break
+			}
+			fmt.Fprintf(&b, "- `%s`\n", f)
+		}
+	}
+	return b.String()
+}

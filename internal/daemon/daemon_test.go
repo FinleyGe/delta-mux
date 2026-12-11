@@ -150,6 +150,9 @@ case "$1 $2" in
   "thread merge")
     echo '{"operation":"merged","conflicting_paths":["auth.go"]}'
     ;;
+  "thread send")
+    echo '{"operation":"sent"}'
+    ;;
   "thread show")
     echo '[{"id":"th_root","name":"OAuth","transcript":"USER: build oauth"}]'
     ;;
