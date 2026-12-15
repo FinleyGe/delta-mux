@@ -193,6 +193,7 @@ var rootCommands = []cmdSpec{
 	{name: "archive", description: "Archive and unmount worktree", positionals: []argKind{argActiveTarget}},
 	{name: "unarchive", description: "Restore archived worktree and remount", positionals: []argKind{argArchivedTarget}},
 	{name: "open", description: "Open worktree thread in Delta Desktop", positionals: []argKind{argAnyTarget}},
+	{name: "rename", description: "Rename worktree and sync Delta thread title", positionals: []argKind{argAnyTarget, argFreeText}},
 	{
 		name:               "adopt",
 		description:        "Import an existing Delta thread",

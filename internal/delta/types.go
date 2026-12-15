@@ -236,6 +236,32 @@ type OrgListResult struct {
 // GenericResult holds arbitrary JSON maps for commands with flexible output.
 type GenericResult map[string]any
 
+// ThreadStatusProducer holds the producer sequence metadata returned by `delta --json thread status`.
+type ThreadStatusProducer struct {
+	Source       string `json:"source"`
+	ExternalID   string `json:"external_id"`
+	NextSequence int    `json:"next_sequence"`
+}
+
+// ThreadStatusResult represents `delta --json thread status <threadID> --source ... --external-id ...`.
+type ThreadStatusResult struct {
+	Operation string                `json:"operation,omitempty"`
+	ThreadID  string                `json:"thread_id,omitempty"`
+	Title     string                `json:"title,omitempty"`
+	Producer  *ThreadStatusProducer `json:"producer,omitempty"`
+}
+
+// ThreadAppendReceipt represents one NDJSON receipt line returned by `delta --json thread append`.
+type ThreadAppendReceipt struct {
+	Operation    string `json:"operation,omitempty"`
+	ThreadID     string `json:"thread_id,omitempty"`
+	Sequence     int    `json:"sequence,omitempty"`
+	NextSequence int    `json:"next_sequence,omitempty"`
+	Disposition  string `json:"disposition,omitempty"`
+	Status       string `json:"status,omitempty"`
+	Duplicate    bool   `json:"duplicate,omitempty"`
+}
+
 // NormalizeOpenTarget converts a bare thread ID into a delta://thread/ URL.
 func NormalizeOpenTarget(target string) string {
 	target = strings.TrimSpace(target)

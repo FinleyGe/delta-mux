@@ -83,11 +83,18 @@ func (c *Client) effectiveEnv() []string {
 }
 
 func (c *Client) run(ctx context.Context, dir string, args ...string) ([]byte, []byte, error) {
+	return c.runWithStdin(ctx, dir, nil, args...)
+}
+
+func (c *Client) runWithStdin(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, []byte, error) {
 	cmd := exec.CommandContext(ctx, c.BinPath, args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
 	cmd.Env = c.effectiveEnv()
+	if len(stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -105,8 +112,12 @@ func (c *Client) run(ctx context.Context, dir string, args ...string) ([]byte, [
 }
 
 func (c *Client) runJSON(ctx context.Context, dir string, args ...string) ([]byte, []byte, error) {
+	return c.runJSONWithStdin(ctx, dir, nil, args...)
+}
+
+func (c *Client) runJSONWithStdin(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, []byte, error) {
 	fullArgs := append([]string{"--json"}, args...)
-	stdout, stderr, err := c.run(ctx, dir, fullArgs...)
+	stdout, stderr, err := c.runWithStdin(ctx, dir, stdin, fullArgs...)
 	if err != nil {
 		return stdout, stderr, err
 	}
@@ -336,6 +347,68 @@ func (c *Client) ThreadUnarchive(ctx context.Context, threadID string) (GenericR
 		return nil, err
 	}
 	return decodeGenericOrEmpty(out), nil
+}
+
+// ThreadUpdateTitle updates a Delta thread's title by appending a session-scoped
+// `session_info_update` schema-1 record via `delta --json thread status` and `delta --json thread append`.
+func (c *Client) ThreadUpdateTitle(ctx context.Context, threadID, title string) error {
+	threadID = strings.TrimSpace(threadID)
+	title = strings.TrimSpace(title)
+	if threadID == "" || title == "" {
+		return fmt.Errorf("thread_id and title are required")
+	}
+	const source = "delta-mux"
+	externalID := "title-sync-" + threadID
+
+	statusOut, _, err := c.runJSON(ctx, "", "thread", "status", threadID, "--source", source, "--external-id", externalID)
+	if err != nil {
+		return err
+	}
+	var st ThreadStatusResult
+	if err := json.Unmarshal(bytes.TrimSpace(statusOut), &st); err != nil {
+		return fmt.Errorf("decode thread status: %w", err)
+	}
+	nextSeq := 1
+	if st.Producer != nil && st.Producer.NextSequence >= 1 {
+		nextSeq = st.Producer.NextSequence
+	}
+
+	record := map[string]any{
+		"schemaVersion": 1,
+		"sequence":      nextSeq,
+		"update": map[string]any{
+			"sessionUpdate": "session_info_update",
+			"title":         title,
+		},
+	}
+	payload, err := json.Marshal(record)
+	if err != nil {
+		return fmt.Errorf("encode session_info_update: %w", err)
+	}
+	payload = append(payload, '\n')
+
+	appendOut, _, err := c.runJSONWithStdin(ctx, "", payload, "thread", "append", threadID,
+		"--source", source, "--external-id", externalID, "--acknowledge", "local")
+	if err != nil {
+		return err
+	}
+	line := bytes.TrimSpace(appendOut)
+	if idx := bytes.IndexByte(line, '\n'); idx >= 0 {
+		line = bytes.TrimSpace(line[:idx])
+	}
+	if len(line) > 0 {
+		var receipt ThreadAppendReceipt
+		if err := json.Unmarshal(line, &receipt); err == nil {
+			disp := receipt.Disposition
+			if disp == "" {
+				disp = receipt.Status
+			}
+			if disp != "" && disp != "recorded" && disp != "duplicate" {
+				return fmt.Errorf("delta thread append unexpected disposition %q", disp)
+			}
+		}
+	}
+	return nil
 }
 
 // ThreadShowSummarize runs `delta --json thread show <threadID> --format summarize`.

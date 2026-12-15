@@ -241,6 +241,43 @@ func TestCleanTitle(t *testing.T) {
 	}
 }
 
+func TestPickBestTitle(t *testing.T) {
+	t1 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(5 * time.Minute)
+	t3 := t1.Add(10 * time.Minute)
+
+	// Explicit title beats a newer non-explicit prompt title.
+	got, ok := PickBestTitle([]store.AgentSession{
+		{ID: "s1", Agent: "omp", Title: "Explicit OMP Title", ExplicitTitle: true, UpdatedAt: t1},
+		{ID: "s2", Agent: "agy", Title: "Newer fallback prompt", ExplicitTitle: false, UpdatedAt: t3},
+	})
+	if !ok || got != "Explicit OMP Title" {
+		t.Fatalf("PickBestTitle(explicit vs fallback) = (%q, %v), want (%q, true)", got, ok, "Explicit OMP Title")
+	}
+
+	// Among explicit titles, most recently updated wins.
+	got, ok = PickBestTitle([]store.AgentSession{
+		{ID: "s1", Agent: "omp", Title: "Older Explicit", ExplicitTitle: true, UpdatedAt: t1},
+		{ID: "s2", Agent: "claude", Title: "Newer Explicit", ExplicitTitle: true, UpdatedAt: t2},
+	})
+	if !ok || got != "Newer Explicit" {
+		t.Fatalf("PickBestTitle(two explicit) = (%q, %v), want (%q, true)", got, ok, "Newer Explicit")
+	}
+
+	// Among non-explicit titles, most recently updated wins.
+	got, ok = PickBestTitle([]store.AgentSession{
+		{ID: "s1", Agent: "agy", Title: "Older prompt", ExplicitTitle: false, UpdatedAt: t1},
+		{ID: "s2", Agent: "codex", Title: "Newer prompt", ExplicitTitle: false, UpdatedAt: t2},
+	})
+	if !ok || got != "Newer prompt" {
+		t.Fatalf("PickBestTitle(two fallback) = (%q, %v), want (%q, true)", got, ok, "Newer prompt")
+	}
+
+	if _, ok := PickBestTitle([]store.AgentSession{{ID: "empty", Title: "   "}}); ok {
+		t.Fatal("expected PickBestTitle to ignore blank titles")
+	}
+}
+
 func mustJSON(t *testing.T, v any) string {
 	t.Helper()
 	b, err := json.Marshal(v)

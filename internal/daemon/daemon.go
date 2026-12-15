@@ -63,6 +63,9 @@ type Server struct {
 	initialSyncDone bool
 	initialSyncCh   chan struct{}
 
+	titleSyncMu   sync.Mutex
+	titleSyncLast map[string]string
+
 	httpServer *http.Server
 	listener   net.Listener
 	shutdownCh chan struct{}
@@ -83,6 +86,7 @@ func NewServer(version string, st *store.Store, cfg config.Config, deltaClient *
 		parentThreadByChild: make(map[string]string),
 		initialSyncCh:       make(chan struct{}),
 		shutdownCh:          make(chan struct{}),
+		titleSyncLast:       make(map[string]string),
 	}
 }
 
@@ -94,6 +98,33 @@ func (s *Server) daemonBaseContext() context.Context {
 		return ctx
 	}
 	return context.Background()
+}
+
+func (s *Server) syncThreadTitleAsync(threadID, title string) {
+	threadID = strings.TrimSpace(threadID)
+	title = strings.TrimSpace(title)
+	if threadID == "" || title == "" || s.Delta == nil {
+		return
+	}
+	s.titleSyncMu.Lock()
+	if s.titleSyncLast[threadID] == title {
+		s.titleSyncMu.Unlock()
+		return
+	}
+	s.titleSyncLast[threadID] = title
+	s.titleSyncMu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(s.daemonBaseContext(), 15*time.Second)
+		defer cancel()
+		if err := s.Delta.ThreadUpdateTitle(ctx, threadID, title); err != nil {
+			s.titleSyncMu.Lock()
+			if s.titleSyncLast[threadID] == title {
+				delete(s.titleSyncLast, threadID)
+			}
+			s.titleSyncMu.Unlock()
+		}
+	}()
 }
 
 func (s *Server) markInitialSyncDone() {
@@ -436,6 +467,18 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			}
 			merged := sessions.MergeSessions(views[i].Node.Sessions, disc, dirs, "", "")
 			views[i].SessionCount = len(merged)
+			if views[i].Node.EffectiveNameSource() == store.NameSourceAuto {
+				if bestTitle, ok := sessions.PickBestTitle(merged); ok && bestTitle != views[i].Node.Name {
+					if cur, exists := s.Store.Get(views[i].Node.ID); exists && cur.EffectiveNameSource() == store.NameSourceAuto {
+						cur.Name = bestTitle
+						cur.NameSource = store.NameSourceAuto
+						if updated, uErr := s.Store.Upsert(cur); uErr == nil {
+							views[i].Node = updated
+							s.syncThreadTitleAsync(updated.ThreadID, bestTitle)
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -767,6 +810,48 @@ func (s *Server) handleWorktreeAction(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, ActionNodeResponse{Node: s.buildNodeView(updated, false)})
 
+	case "rename":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		var req RenameRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+			return
+		}
+		newName := strings.TrimSpace(req.Name)
+		if newName == "" {
+			writeErr(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		node, ok := s.Store.Get(id)
+		if !ok {
+			writeErr(w, http.StatusNotFound, fmt.Sprintf("worktree %q not found", id))
+			return
+		}
+		node.Name = newName
+		node.NameSource = store.NameSourceManual
+		updated, err := s.Store.Upsert(node)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		notice := ""
+		if s.Delta != nil && strings.TrimSpace(updated.ThreadID) != "" {
+			if err := s.Delta.ThreadUpdateTitle(r.Context(), updated.ThreadID, newName); err != nil {
+				notice = fmt.Sprintf("Renamed locally, but Delta thread title sync failed: %v", err)
+			} else {
+				s.titleSyncMu.Lock()
+				s.titleSyncLast[updated.ThreadID] = newName
+				s.titleSyncMu.Unlock()
+			}
+		}
+		writeJSON(w, http.StatusOK, ActionNodeResponse{
+			Node:   s.buildNodeView(updated, false),
+			Notice: notice,
+		})
+
 	case "preset":
 		if r.Method != http.MethodPost {
 			writeErr(w, http.StatusMethodNotAllowed, "POST required")
@@ -963,9 +1048,14 @@ func (s *Server) createRootWorktree(ctx context.Context, req CreateWorktreeReque
 	}
 
 	nodeID := store.NewNodeID()
+	nameSource := store.NameSourceManual
+	if rawName == "" {
+		nameSource = store.NameSourceAuto
+	}
 	node := store.WorktreeNode{
 		ID:          nodeID,
 		Name:        name,
+		NameSource:  nameSource,
 		RepoName:    primary.name,
 		RepoPath:    primary.path,
 		Tag:         tag,
@@ -1053,11 +1143,16 @@ func (s *Server) forkWorktree(ctx context.Context, parentRef string, req ForkWor
 	}
 
 	nodeID := store.NewNodeID()
+	nameSource := store.NameSourceManual
+	if rawName == "" {
+		nameSource = store.NameSourceAuto
+	}
 	child := store.WorktreeNode{
-		ID:        nodeID,
-		ParentID:  parent.ID,
-		Name:      name,
-		RepoName:  parent.RepoName,
+		ID:         nodeID,
+		ParentID:   parent.ID,
+		Name:       name,
+		NameSource: nameSource,
+		RepoName:   parent.RepoName,
 		RepoPath:  parent.RepoPath,
 		Tag:       tag,
 		ThreadID:  childThreadID,
@@ -1473,13 +1568,15 @@ func (s *Server) recordNodeSession(ref string, req RecordSessionRequest) (store.
 		mountDir = node.MountDir
 	}
 
+	cleanTitle := sessions.CleanTitle(req.Title)
 	sess := store.AgentSession{
-		ID:        strings.TrimSpace(req.ID),
-		Agent:     strings.ToLower(strings.TrimSpace(req.Agent)),
-		Title:     sessions.CleanTitle(req.Title),
-		MountDir:  mountDir,
-		UpdatedAt: time.Now().UTC(),
-		Source:    strings.TrimSpace(req.Source),
+		ID:            strings.TrimSpace(req.ID),
+		Agent:         strings.ToLower(strings.TrimSpace(req.Agent)),
+		Title:         cleanTitle,
+		ExplicitTitle: cleanTitle != "",
+		MountDir:      mountDir,
+		UpdatedAt:     time.Now().UTC(),
+		Source:        strings.TrimSpace(req.Source),
 	}
 	if sess.Source == "" {
 		sess.Source = "recorded"
@@ -2975,8 +3072,8 @@ treeLoop:
 				existing.RepoName = repoName
 				changed = true
 			}
-			if (existing.Name == "New Thread" || existing.Name == "Fork") &&
-				displayName != "" && displayName != "New Thread" && displayName != "Fork" {
+			if existing.EffectiveNameSource() == store.NameSourceAuto &&
+				!store.IsGenericName(displayName) && existing.Name != displayName {
 				existing.Name = displayName
 				changed = true
 			}
@@ -2998,10 +3095,15 @@ treeLoop:
 		if rc, ok := cfg.RepoForPath(repoPath); ok && rc.DefaultTag != "" {
 			tag = rc.DefaultTag
 		}
+		syncedNameSource := store.NameSourceManual
+		if store.IsGenericName(t.Name) {
+			syncedNameSource = store.NameSourceAuto
+		}
 		nodeID := store.NewNodeID()
 		node := store.WorktreeNode{
 			ID:          nodeID,
 			Name:        displayName,
+			NameSource:  syncedNameSource,
 			RepoName:    repoName,
 			RepoPath:    repoPath,
 			Tag:         tag,

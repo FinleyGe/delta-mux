@@ -22,15 +22,22 @@ type AttachedWorktree struct {
 	MountDir    string `json:"mount_dir,omitempty"`
 }
 
+// NameSource values track whether a node's display name is auto-managed or user-set.
+const (
+	NameSourceAuto   = "auto"
+	NameSourceManual = "manual"
+)
+
 // AgentSession records a resumable agent conversation created inside a mounted worktree directory.
 type AgentSession struct {
-	ID        string    `json:"id"`
-	Agent     string    `json:"agent"`
-	Title     string    `json:"title,omitempty"`
-	MountDir  string    `json:"mount_dir,omitempty"`
-	CreatedAt time.Time `json:"created_at,omitempty"`
-	UpdatedAt time.Time `json:"updated_at,omitempty"`
-	Source    string    `json:"source,omitempty"`
+	ID            string    `json:"id"`
+	Agent         string    `json:"agent"`
+	Title         string    `json:"title,omitempty"`
+	ExplicitTitle bool      `json:"explicit_title,omitempty"`
+	MountDir      string    `json:"mount_dir,omitempty"`
+	CreatedAt     time.Time `json:"created_at,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at,omitempty"`
+	Source        string    `json:"source,omitempty"`
 }
 
 // WorktreeNode represents one sidebar item in delta-mux.
@@ -41,6 +48,7 @@ type WorktreeNode struct {
 	ID          string             `json:"id"`
 	ParentID    string             `json:"parent_id,omitempty"`
 	Name        string             `json:"name"`
+	NameSource  string             `json:"name_source,omitempty"` // "auto" or "manual"
 	RepoName    string             `json:"repo_name"`
 	RepoPath    string             `json:"repo_path,omitempty"`
 	Tag         string             `json:"tag,omitempty"`
@@ -61,6 +69,29 @@ type WorktreeNode struct {
 	UpdatedAt   time.Time          `json:"updated_at"`
 }
 
+// IsGenericName reports whether name is empty or a default placeholder title.
+func IsGenericName(name string) bool {
+	n := strings.TrimSpace(name)
+	return n == "" ||
+		strings.EqualFold(n, "New Thread") ||
+		strings.EqualFold(n, "Fork") ||
+		strings.EqualFold(n, "New conversation") ||
+		strings.EqualFold(n, "Recorded conversation")
+}
+
+// EffectiveNameSource returns NameSource when explicitly set, or infers it for legacy nodes.
+func (n WorktreeNode) EffectiveNameSource() string {
+	switch strings.ToLower(strings.TrimSpace(n.NameSource)) {
+	case NameSourceAuto:
+		return NameSourceAuto
+	case NameSourceManual:
+		return NameSourceManual
+	}
+	if IsGenericName(n.Name) {
+		return NameSourceAuto
+	}
+	return NameSourceManual
+}
 // EffectiveWorktrees returns all attached worktrees for this node.
 // When Worktrees is empty (legacy single-repo nodes), it synthesizes a 1-element slice
 // from RepoName/RepoPath/WorktreeRef/MountDir.

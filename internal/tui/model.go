@@ -57,6 +57,7 @@ type Model struct {
 	resumeModal   resumeModalState
 	settingsModal settingsModalState
 	tagInput      textinput.Model
+	renameInput   textinput.Model
 	targetNode  daemon.NodeView
 	diffResp    daemon.DiffResponse
 	diffVP      viewport.Model
@@ -135,6 +136,12 @@ func New(opts Options) Model {
 	ti.Width = 42
 	styleTextInput(&ti)
 
+	ri := textinput.New()
+	ri.Placeholder = "New worktree title"
+	ri.CharLimit = 120
+	ri.Width = 42
+	styleTextInput(&ri)
+
 	groupMode := GroupByTag
 	if opts.DataDir != "" {
 		if gm, ok := ParseGroupMode(loadTUIPrefs(opts.DataDir).GroupMode); ok {
@@ -151,6 +158,7 @@ func New(opts Options) Model {
 		expandedNodes: make(map[string]bool),
 		filterInput:   fi,
 		tagInput:      ti,
+		renameInput:   ri,
 		spinner:       sp,
 		busy:          true,
 		busyLabel:     "Loading worktrees...",
@@ -647,6 +655,29 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 
+	case modalRename:
+		switch msg.String() {
+		case "esc":
+			m.modal = modalNone
+			return m, nil
+		case "enter":
+			id := m.targetNode.Node.ID
+			name := strings.TrimSpace(m.renameInput.Value())
+			if name == "" {
+				m.toast = "Title cannot be empty"
+				m.toastErr = true
+				return m, nil
+			}
+			m.modal = modalNone
+			m.busy = true
+			m.busyLabel = "Renaming worktree..."
+			return m, tea.Batch(m.spinner.Tick, m.renameNodeCmd(id, name))
+		default:
+			var cmd tea.Cmd
+			m.renameInput, cmd = m.renameInput.Update(msg)
+			return m, cmd
+		}
+
 	case modalUnmountConfirm:
 		switch msg.String() {
 		case "y", "enter":
@@ -1063,6 +1094,18 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.modal = modalTag
 		return m, textinput.Blink
 
+	case config.MatchKey(key, kb.Rename):
+		nv, ok := m.selectedNode()
+		if !ok {
+			return m, nil
+		}
+		m.targetNode = nv
+		m.renameInput.SetValue(nv.Node.Name)
+		m.renameInput.CursorEnd()
+		m.renameInput.Focus()
+		m.modal = modalRename
+		return m, textinput.Blink
+
 	case config.MatchKey(key, kb.Group):
 		if m.groupMode == GroupByTag {
 			m.groupMode = GroupByRepo
@@ -1300,6 +1343,23 @@ func (m Model) updateTagCmd(id, tag string) tea.Cmd {
 	}
 }
 
+func (m Model) renameNodeCmd(id, name string) tea.Cmd {
+	c := m.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		var resp daemon.ActionNodeResponse
+		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/rename", daemon.RenameRequest{Name: name}, &resp); err != nil {
+			return actionDoneMsg{err: err}
+		}
+		toast := fmt.Sprintf("Renamed to %q", name)
+		if resp.Notice != "" {
+			toast = resp.Notice
+		}
+		return actionDoneMsg{toast: toast, refresh: true, selectID: id}
+	}
+}
+
 func (m Model) updatePresetCmd(id, preset string) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
@@ -1416,6 +1476,12 @@ func (m Model) View() string {
 		body := styleModalTitle.Render("Edit Tag / Group") + "\n\n" +
 			styleMuted.Render("Worktree: "+m.targetNode.Node.Name) + "\n\n" +
 			m.tagInput.View() + "\n\n" +
+			styleMuted.Render("Enter save  ·  Esc cancel")
+		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, styleModal.Render(body))
+	case modalRename:
+		body := styleModalTitle.Render("Rename Worktree") + "\n\n" +
+			styleMuted.Render("Current: "+m.targetNode.Node.Name) + "\n\n" +
+			m.renameInput.View() + "\n\n" +
 			styleMuted.Render("Enter save  ·  Esc cancel")
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, styleModal.Render(body))
 	case modalUnmountConfirm:

@@ -44,6 +44,7 @@ type KeybindingsConfig struct {
 	Unarchive    []string `toml:"unarchive" json:"unarchive"`
 	OpenDelta    []string `toml:"open_delta" json:"open_delta"`
 	Tag          []string `toml:"tag" json:"tag"`
+	Rename       []string `toml:"rename" json:"rename"`
 	Preset       []string `toml:"preset" json:"preset"`
 	Projects     []string `toml:"projects" json:"projects"`
 	Group        []string `toml:"group" json:"group"`
@@ -74,6 +75,7 @@ func DefaultKeybindings() KeybindingsConfig {
 		Unarchive:    []string{"u"},
 		OpenDelta:    []string{"o"},
 		Tag:          []string{"t"},
+		Rename:       []string{"e"},
 		Preset:       []string{"p"},
 		Projects:     []string{"P"},
 		Group:        []string{"g"},
@@ -123,6 +125,7 @@ func (k KeybindingsConfig) WithDefaults() KeybindingsConfig {
 		Unarchive:    mergeKeySlice(d.Unarchive, k.Unarchive),
 		OpenDelta:    mergeKeySlice(d.OpenDelta, k.OpenDelta),
 		Tag:          mergeKeySlice(d.Tag, k.Tag),
+		Rename:       mergeKeySlice(d.Rename, k.Rename),
 		Preset:       mergeKeySlice(d.Preset, k.Preset),
 		Projects:     mergeKeySlice(d.Projects, k.Projects),
 		Group:        mergeKeySlice(d.Group, k.Group),

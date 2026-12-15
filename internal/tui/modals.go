@@ -24,6 +24,7 @@ const (
 	modalProjects
 	modalResume
 	modalTag
+	modalRename
 	modalUnmountConfirm
 	modalArchiveConfirm
 	modalMergeConfirm
@@ -1158,6 +1159,7 @@ func renderHelpModal(snap daemon.StateSnapshot, maxW, maxH int) string {
 		{config.FormatKeys(kb.Unarchive), "Unarchive (or unmount active)"},
 		{config.FormatKeys(kb.OpenDelta), "Open thread in Delta Desktop"},
 		{config.FormatKeys(kb.Tag), "Edit tag / group"},
+		{config.FormatKeys(kb.Rename), "Rename worktree & Delta thread"},
 		{config.FormatKeys(kb.Preset), "Switch worktree startup preset"},
 		{config.FormatKeys(kb.Projects), "Manage / switch attached projects"},
 	}

@@ -196,3 +196,51 @@ func TestMountProcessLifecycle(t *testing.T) {
 		t.Fatalf("Stop failed: %v", err)
 	}
 }
+
+func TestThreadUpdateTitle(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "title.log")
+	script := filepath.Join(dir, "delta")
+	body := `#!/bin/sh
+echo "ARGS=$*" >> "` + logFile + `"
+if [ "$1" = "--json" ]; then shift; fi
+if [ "$1" = "thread" ] && [ "$2" = "status" ]; then
+  printf '%s\n' '{"operation":"status","thread_id":"th_1","producer":{"source":"delta-mux","external_id":"title-sync-th_1","next_sequence":3}}'
+  exit 0
+fi
+if [ "$1" = "thread" ] && [ "$2" = "append" ]; then
+  STDIN_DATA="$(cat)"
+  echo "STDIN=$STDIN_DATA" >> "` + logFile + `"
+  printf '%s\n' '{"operation":"appended","thread_id":"th_1","sequence":3,"next_sequence":4,"disposition":"recorded","turn_sequence":null}'
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewClient(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ThreadUpdateTitle(context.Background(), "th_1", "Auto Title"); err != nil {
+		t.Fatalf("ThreadUpdateTitle failed: %v", err)
+	}
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(rawLog)
+	if !strings.Contains(logText, "ARGS=--json thread status th_1 --source delta-mux --external-id title-sync-th_1") {
+		t.Fatalf("expected thread status call:\n%s", logText)
+	}
+	if !strings.Contains(logText, "ARGS=--json thread append th_1 --source delta-mux --external-id title-sync-th_1 --acknowledge local") {
+		t.Fatalf("expected thread append call:\n%s", logText)
+	}
+	if !strings.Contains(logText, `"sequence":3`) || !strings.Contains(logText, `"sessionUpdate":"session_info_update"`) || !strings.Contains(logText, `"title":"Auto Title"`) {
+		t.Fatalf("unexpected append stdin payload:\n%s", logText)
+	}
+	if strings.Contains(logText, "turnSequence") {
+		t.Fatalf("session_info_update must not include turnSequence:\n%s", logText)
+	}
+}

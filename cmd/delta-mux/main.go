@@ -64,6 +64,8 @@ func run(args []string) error {
 		return cmdUnarchive(args[1:])
 	case "open":
 		return cmdOpen(args[1:])
+	case "rename":
+		return cmdRename(args[1:])
 	case "adopt":
 		return cmdAdopt(args[1:])
 	case "session", "sessions":
@@ -113,6 +115,7 @@ Worktree commands (every item = 1 isolated Delta thread with 1+ attached repos):
   delta-mux archive <target>       Archive & unmount (never deletes history)
   delta-mux unarchive <target>     Restore archived worktree & remount
   delta-mux open <target>          Open worktree thread in Delta Desktop
+  delta-mux rename <target> <name> Rename worktree & sync Delta thread title
   delta-mux adopt <thread-id> [--name <name>] [--tag <tag>] [--preset <p>]
   delta-mux resume <target> [--session <id>] [--agent <name>] [--last]
   delta-mux session list <target> [--agent <name>] [--json]
@@ -651,6 +654,32 @@ func cmdOpen(args []string) error {
 		return err
 	}
 	fmt.Println("Opened in Delta Desktop.")
+	return nil
+}
+
+func cmdRename(args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("usage: delta-mux rename <id-or-name> <new-title>")
+	}
+	target := args[0]
+	newName := strings.TrimSpace(strings.Join(args[1:], " "))
+	if newName == "" {
+		return fmt.Errorf("usage: delta-mux rename <id-or-name> <new-title>")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	client, _, err := ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+	var resp daemon.ActionNodeResponse
+	if err := client.PostJSON(ctx, "/api/worktrees/"+target+"/rename", daemon.RenameRequest{Name: newName}, &resp); err != nil {
+		return err
+	}
+	fmt.Printf("Renamed %s -> %q\n", resp.Node.Node.ID, resp.Node.Node.Name)
+	if resp.Notice != "" {
+		fmt.Fprintf(os.Stderr, "Note: %s\n", resp.Notice)
+	}
 	return nil
 }
 

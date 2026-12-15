@@ -254,8 +254,13 @@ func MergeSessions(recorded, discovered []store.AgentSession, activeMountDirs []
 		if existing, exists := byKey[k]; exists {
 			if existing.Title == "" && s.Title != "" {
 				existing.Title = s.Title
+				existing.ExplicitTitle = s.ExplicitTitle
+			} else if s.Title != "" && s.ExplicitTitle && !existing.ExplicitTitle {
+				existing.Title = s.Title
+				existing.ExplicitTitle = true
 			} else if s.Title != "" && existing.Source == "recorded" && s.Source != "recorded" {
 				existing.Title = s.Title
+				existing.ExplicitTitle = s.ExplicitTitle
 			}
 			if !s.CreatedAt.IsZero() && (existing.CreatedAt.IsZero() || s.CreatedAt.Before(existing.CreatedAt)) {
 				existing.CreatedAt = s.CreatedAt
@@ -304,6 +309,47 @@ func MergeSessions(recorded, discovered []store.AgentSession, activeMountDirs []
 		out = out[:store.DefaultMaxNodeSessions]
 	}
 	return out
+}
+
+// PickBestTitle selects the best non-empty title from a node's sessions.
+// Sessions with an explicit title (e.g. omp title, claude custom-title, codex session index)
+// take precedence over fallback prompt titles; ties break by most recent UpdatedAt/CreatedAt.
+func PickBestTitle(sessions []store.AgentSession) (string, bool) {
+	var best store.AgentSession
+	var bestTitle string
+	found := false
+	for _, s := range sessions {
+		title := CleanTitle(s.Title)
+		if title == "" {
+			continue
+		}
+		if !found {
+			best = s
+			bestTitle = title
+			found = true
+			continue
+		}
+		if s.ExplicitTitle != best.ExplicitTitle {
+			if s.ExplicitTitle {
+				best = s
+				bestTitle = title
+			}
+			continue
+		}
+		sTime := s.UpdatedAt
+		if sTime.IsZero() {
+			sTime = s.CreatedAt
+		}
+		bTime := best.UpdatedAt
+		if bTime.IsZero() {
+			bTime = best.CreatedAt
+		}
+		if sTime.After(bTime) {
+			best = s
+			bestTitle = title
+		}
+	}
+	return bestTitle, found
 }
 
 // CleanTitle normalizes an extracted prompt/title to a single concise display line.
@@ -657,18 +703,20 @@ func parseClaudeSessionFile(fp string, de fs.DirEntry, defaultMount string, dirS
 	if createdAt.IsZero() {
 		createdAt = updatedAt
 	}
+	explicitTitle := customTitle != ""
 	title := customTitle
 	if title == "" {
 		title = firstUserTitle
 	}
 	return store.AgentSession{
-		ID:        sessionID,
-		Agent:     "claude",
-		Title:     CleanTitle(title),
-		MountDir:  mountDir,
-		CreatedAt: createdAt,
-		UpdatedAt: updatedAt,
-		Source:    "claude",
+		ID:            sessionID,
+		Agent:         "claude",
+		Title:         CleanTitle(title),
+		ExplicitTitle: explicitTitle,
+		MountDir:      mountDir,
+		CreatedAt:     createdAt,
+		UpdatedAt:     updatedAt,
+		Source:        "claude",
 	}, true
 }
 
@@ -758,6 +806,7 @@ func discoverCodexSessions(paths Paths, dirSet map[string]string) []store.AgentS
 	out := make([]store.AgentSession, 0, len(matches))
 	for _, m := range matches {
 		title := indexTitles[m.id]
+		explicitTitle := strings.TrimSpace(title) != ""
 		if title == "" {
 			title = historyTitles[m.id]
 		}
@@ -769,13 +818,14 @@ func discoverCodexSessions(paths Paths, dirSet map[string]string) []store.AgentS
 			updatedAt = it
 		}
 		out = append(out, store.AgentSession{
-			ID:        m.id,
-			Agent:     "codex",
-			Title:     CleanTitle(title),
-			MountDir:  m.mountDir,
-			CreatedAt: m.createdAt,
-			UpdatedAt: updatedAt,
-			Source:    "codex",
+			ID:            m.id,
+			Agent:         "codex",
+			Title:         CleanTitle(title),
+			ExplicitTitle: explicitTitle,
+			MountDir:      m.mountDir,
+			CreatedAt:     m.createdAt,
+			UpdatedAt:     updatedAt,
+			Source:        "codex",
 		})
 	}
 	return out
@@ -1094,18 +1144,20 @@ func parseOmpSessionFile(fp string, de fs.DirEntry, dirSet map[string]string) (s
 	if title == "" {
 		title = sessionInfoName
 	}
+	explicitTitle := strings.TrimSpace(title) != ""
 	if title == "" {
 		title = firstUserTitle
 	}
 
 	return store.AgentSession{
-		ID:        sessionID,
-		Agent:     "omp",
-		Title:     CleanTitle(title),
-		MountDir:  mountDir,
-		CreatedAt: createdAt,
-		UpdatedAt: updatedAt,
-		Source:    "omp",
+		ID:            sessionID,
+		Agent:         "omp",
+		Title:         CleanTitle(title),
+		ExplicitTitle: explicitTitle,
+		MountDir:      mountDir,
+		CreatedAt:     createdAt,
+		UpdatedAt:     updatedAt,
+		Source:        "omp",
 	}, true
 }
 

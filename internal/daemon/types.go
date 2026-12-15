@@ -8,7 +8,7 @@ import (
 
 // DaemonAPIVersion is bumped whenever daemon IPC routes or schemas change incompatibly.
 // Clients automatically replace stale daemons running an older API version.
-const DaemonAPIVersion = 15
+const DaemonAPIVersion = 16
 
 // HealthResponse is returned by GET /health.
 type HealthResponse struct {
@@ -148,6 +148,11 @@ type MergeResponse struct {
 // TagRequest configures POST /api/worktrees/{id}/tag.
 type TagRequest struct {
 	Tag string `json:"tag"`
+}
+
+// RenameRequest configures POST /api/worktrees/{id}/rename.
+type RenameRequest struct {
+	Name string `json:"name"`
 }
 
 // PresetRequest configures POST /api/worktrees/{id}/preset.
