@@ -766,9 +766,16 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "y", "enter":
 			node := m.targetNode.Node
+			childCount := activeDescendantCount(m.state.Nodes, node.ID)
 			m.modal = modalNone
 			m.busy = true
-			m.busyLabel = fmt.Sprintf("Archiving & unmounting %q...", node.Name)
+			if childCount == 1 {
+				m.busyLabel = fmt.Sprintf("Archiving & unmounting %q (+1 child)...", node.Name)
+			} else if childCount > 1 {
+				m.busyLabel = fmt.Sprintf("Archiving & unmounting %q (+%d children)...", node.Name, childCount)
+			} else {
+				m.busyLabel = fmt.Sprintf("Archiving & unmounting %q...", node.Name)
+			}
 			return m, tea.Batch(m.spinner.Tick, m.archiveWorktreeCmd(node.ID))
 		case "n", "esc", "q":
 			m.modal = modalNone
@@ -1423,6 +1430,35 @@ func (m Model) unmountWorktreeCmd(id string) tea.Cmd {
 	}
 }
 
+func activeDescendantCount(nodes []daemon.NodeView, rootID string) int {
+	if rootID == "" || len(nodes) == 0 {
+		return 0
+	}
+	childrenByParent := make(map[string][]daemon.NodeView)
+	for _, nv := range nodes {
+		if nv.Node.ParentID != "" {
+			childrenByParent[nv.Node.ParentID] = append(childrenByParent[nv.Node.ParentID], nv)
+		}
+	}
+	visited := map[string]bool{rootID: true}
+	count := 0
+	var walk func(parentID string)
+	walk = func(parentID string) {
+		for _, ch := range childrenByParent[parentID] {
+			if visited[ch.Node.ID] {
+				continue
+			}
+			visited[ch.Node.ID] = true
+			if !ch.Node.Archived {
+				count++
+			}
+			walk(ch.Node.ID)
+		}
+	}
+	walk(rootID)
+	return count
+}
+
 func (m Model) archiveWorktreeCmd(id string) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
@@ -1432,7 +1468,13 @@ func (m Model) archiveWorktreeCmd(id string) tea.Cmd {
 		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/archive", nil, &resp); err != nil {
 			return actionDoneMsg{err: err}
 		}
+		totalChildren := len(resp.ArchivedChildren) + len(resp.ArchivedSubthreadIDs)
 		toast := fmt.Sprintf("Archived & unmounted %q", resp.Node.Node.Name)
+		if totalChildren == 1 {
+			toast += " (+1 child)"
+		} else if totalChildren > 1 {
+			toast += fmt.Sprintf(" (+%d children)", totalChildren)
+		}
 		if resp.Notice != "" {
 			toast += " (" + resp.Notice + ")"
 		}
@@ -1635,12 +1677,23 @@ func (m Model) View() string {
 			styleKeyHint.Render("n / Esc") + styleKeyDesc.Render(" cancel")
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, styleModal.Render(body))
 	case modalArchiveConfirm:
+		childCount := activeDescendantCount(m.state.Nodes, m.targetNode.Node.ID)
+		promptLine := fmt.Sprintf("Archive %q (%s)?", m.targetNode.Node.Name, m.targetNode.Node.RepoName)
+		extraNote := ""
+		if childCount == 1 {
+			promptLine = fmt.Sprintf("Archive %q (%s) and 1 child worktree?", m.targetNode.Node.Name, m.targetNode.Node.RepoName)
+			extraNote = "\n• Also closes tab, unmounts, and archives 1 active child worktree"
+		} else if childCount > 1 {
+			promptLine = fmt.Sprintf("Archive %q (%s) and %d child worktrees?", m.targetNode.Node.Name, m.targetNode.Node.RepoName, childCount)
+			extraNote = fmt.Sprintf("\n• Also closes tabs, unmounts, and archives %d active child worktrees", childCount)
+		}
 		body := styleModalTitle.Render("Archive & Unmount Worktree") + "\n\n" +
-			fmt.Sprintf("Archive %q (%s)?\n\n", m.targetNode.Node.Name, m.targetNode.Node.RepoName) +
-			styleMuted.Render("• Closes its Zellij tab and unmounts local checkout\n• Archives its Delta thread (worktree history is NEVER deleted)\n• Press 'H' + 'u' anytime to restore") + "\n\n" +
+			promptLine + "\n\n" +
+			styleMuted.Render("• Closes its Zellij tab and unmounts local checkout\n• Archives its Delta thread (worktree history is NEVER deleted)"+extraNote+"\n• Press 'H' + 'u' anytime to restore") + "\n\n" +
 			styleKeyHint.Render("y / Enter") + styleKeyDesc.Render(" archive   ") +
 			styleKeyHint.Render("n / Esc") + styleKeyDesc.Render(" cancel")
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, styleModal.Render(body))
+
 	case modalMergeConfirm:
 		parentName := m.parentNameFor(m.targetNode.Node.ParentID)
 		body := styleModalTitle.Render("Merge Forked Worktree") + "\n\n" +

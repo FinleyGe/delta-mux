@@ -682,9 +682,16 @@ func cmdArchive(args []string) error {
 		return err
 	}
 	fmt.Printf("Archived & unmounted %q (%s)\n", resp.Node.Node.Name, resp.Node.Node.ID)
+	for _, child := range resp.ArchivedChildren {
+		fmt.Printf("  archived child %q (%s)\n", child.Node.Name, child.Node.ID)
+	}
+	for _, tid := range resp.ArchivedSubthreadIDs {
+		fmt.Printf("  archived subthread %s\n", tid)
+	}
 	if resp.Notice != "" {
 		fmt.Printf("  note: %s\n", resp.Notice)
 	}
+
 	return nil
 }
 

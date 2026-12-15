@@ -2320,34 +2320,220 @@ func (s *Server) unmountWorktree(ctx context.Context, ref string) (ActionNodeRes
 	}, nil
 }
 
+// collectLocalDescendants returns all unarchived descendant nodes of rootID in post-order
+// (deepest descendants first), traversing through archived intermediates as well.
+func collectLocalDescendants(allNodes []store.WorktreeNode, rootID string) []store.WorktreeNode {
+	childrenByParent := make(map[string][]store.WorktreeNode)
+	for _, n := range allNodes {
+		if n.ParentID != "" {
+			childrenByParent[n.ParentID] = append(childrenByParent[n.ParentID], n)
+		}
+	}
+	visited := map[string]bool{rootID: true}
+	var out []store.WorktreeNode
+	var walk func(parentID string)
+	walk = func(parentID string) {
+		for _, ch := range childrenByParent[parentID] {
+			if visited[ch.ID] {
+				continue
+			}
+			visited[ch.ID] = true
+			walk(ch.ID)
+			if !ch.Archived {
+				out = append(out, ch)
+			}
+		}
+	}
+	walk(rootID)
+	return out
+}
+
+// collectDeltaDescendantThreads returns descendant entries of rootThreadID from a ThreadTreeResult
+// in post-order (deepest descendants first), traversing strictly downward via ParentID.
+func collectDeltaDescendantThreads(tree delta.ThreadTreeResult, rootThreadID string) []delta.ThreadTreeEntry {
+	if rootThreadID == "" || len(tree.Threads) == 0 {
+		return nil
+	}
+	childrenByParent := make(map[string][]delta.ThreadTreeEntry)
+	for _, entry := range tree.Threads {
+		if entry.ID == "" || entry.ParentID == "" {
+			continue
+		}
+		childrenByParent[entry.ParentID] = append(childrenByParent[entry.ParentID], entry)
+	}
+	visited := map[string]bool{rootThreadID: true}
+	var out []delta.ThreadTreeEntry
+	var walk func(parentTID string)
+	walk = func(parentTID string) {
+		for _, ch := range childrenByParent[parentTID] {
+			if visited[ch.ID] {
+				continue
+			}
+			visited[ch.ID] = true
+			walk(ch.ID)
+			out = append(out, ch)
+		}
+	}
+	walk(rootThreadID)
+	return out
+}
+
 func (s *Server) archiveWorktree(ctx context.Context, ref string) (ActionNodeResponse, error) {
 	node, ok := s.Store.Get(ref)
 	if !ok {
 		return ActionNodeResponse{}, fmt.Errorf("worktree %q not found", ref)
 	}
-	if s.Mux != nil && (node.TabName != "" || node.TabID != "") {
-		_ = s.Mux.CloseTab(ctx, mux.TabHandle{Name: node.TabName, ID: node.TabID})
-	}
-	s.stopMount(node.ID)
-	_ = os.Remove(store.NodeDirsFile(s.Store.DataDir(), node.ID))
 
-	var notice string
+	allNodes := s.Store.List(true)
+	byThreadID := make(map[string]store.WorktreeNode, len(allNodes))
+	for _, n := range allNodes {
+		if n.ThreadID != "" {
+			if prev, exists := byThreadID[n.ThreadID]; !exists || (prev.Archived && !n.Archived) {
+				byThreadID[n.ThreadID] = n
+			}
+		}
+	}
+
+	localDescendants := collectLocalDescendants(allNodes, node.ID)
+	seenNodeIDs := map[string]bool{node.ID: true}
+	seenThreadIDs := map[string]bool{}
 	if node.ThreadID != "" {
+		seenThreadIDs[node.ThreadID] = true
+	}
+	for _, d := range localDescendants {
+		seenNodeIDs[d.ID] = true
+		if d.ThreadID != "" {
+			seenThreadIDs[d.ThreadID] = true
+		}
+	}
+
+	var remoteSubthreadIDs []string
+	if s.Delta != nil && node.ThreadID != "" {
+		treeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		tree, err := s.Delta.ThreadTreeAll(treeCtx, node.ThreadID)
+		cancel()
+		if err == nil {
+			for _, entry := range collectDeltaDescendantThreads(tree, node.ThreadID) {
+				if localNode, exists := byThreadID[entry.ID]; exists {
+					if !seenNodeIDs[localNode.ID] {
+						// Include any unvisited local descendants beneath this node first.
+						for _, sub := range collectLocalDescendants(allNodes, localNode.ID) {
+							if !seenNodeIDs[sub.ID] {
+								seenNodeIDs[sub.ID] = true
+								if sub.ThreadID != "" {
+									seenThreadIDs[sub.ThreadID] = true
+								}
+								localDescendants = append(localDescendants, sub)
+							}
+						}
+						seenNodeIDs[localNode.ID] = true
+						if !localNode.Archived {
+							seenThreadIDs[entry.ID] = true
+							localDescendants = append(localDescendants, localNode)
+							continue
+						}
+					}
+					// If already archived locally but still unarchived in Delta, archive on Delta too.
+					if localNode.Archived && !entry.Archived && !seenThreadIDs[entry.ID] {
+						seenThreadIDs[entry.ID] = true
+						remoteSubthreadIDs = append(remoteSubthreadIDs, entry.ID)
+					}
+					continue
+				}
+				if !entry.Archived && !seenThreadIDs[entry.ID] {
+					seenThreadIDs[entry.ID] = true
+					remoteSubthreadIDs = append(remoteSubthreadIDs, entry.ID)
+				}
+			}
+		}
+	}
+
+	nodesToArchive := make([]store.WorktreeNode, 0, len(localDescendants)+1)
+	nodesToArchive = append(nodesToArchive, localDescendants...)
+	nodesToArchive = append(nodesToArchive, node)
+
+	// 1. Close open Zellij tabs sequentially.
+	if s.Mux != nil {
+		for _, n := range nodesToArchive {
+			if n.TabName != "" || n.TabID != "" {
+				_ = s.Mux.CloseTab(ctx, mux.TabHandle{Name: n.TabName, ID: n.TabID})
+			}
+		}
+	}
+
+	// 2. Gracefully stop mounts in parallel so pending edits flush before archiving,
+	// and remove per-node .dirs files.
+	dataDir := s.Store.DataDir()
+	var stopWG sync.WaitGroup
+	for _, n := range nodesToArchive {
+		stopWG.Add(1)
+		go func(nodeID string) {
+			defer stopWG.Done()
+			s.stopMount(nodeID)
+			_ = os.Remove(store.NodeDirsFile(dataDir, nodeID))
+		}(n.ID)
+	}
+	stopWG.Wait()
+
+	// 3. Archive Delta threads and persist archived state (descendants deepest-first, then target).
+	var notices []string
+	archivedChildren := make([]NodeView, 0, len(localDescendants))
+	for _, child := range localDescendants {
+		if s.Delta != nil && child.ThreadID != "" {
+			if _, err := s.Delta.ThreadArchive(ctx, child.ThreadID); err != nil {
+				notices = append(notices, fmt.Sprintf("%s: %v", child.Name, err))
+			}
+		}
+		child.AutoMount = false
+		child.Archived = true
+		child.TabID = ""
+		updatedChild, err := s.Store.Upsert(child)
+		if err != nil {
+			return ActionNodeResponse{}, err
+		}
+		archivedChildren = append(archivedChildren, s.buildNodeView(updatedChild, false))
+	}
+
+	archivedSubthreads := make([]string, 0, len(remoteSubthreadIDs))
+	if s.Delta != nil {
+		for _, tid := range remoteSubthreadIDs {
+			if _, err := s.Delta.ThreadArchive(ctx, tid); err != nil {
+				notices = append(notices, fmt.Sprintf("%s: %v", tid, err))
+				continue
+			}
+			archivedSubthreads = append(archivedSubthreads, tid)
+		}
+	}
+
+	if s.Delta != nil && node.ThreadID != "" {
 		if _, err := s.Delta.ThreadArchive(ctx, node.ThreadID); err != nil {
-			notice = fmt.Sprintf("unmounted locally; delta thread archive note: %v", err)
+			if len(localDescendants) == 0 && len(remoteSubthreadIDs) == 0 {
+				notices = append(notices, err.Error())
+			} else {
+				notices = append(notices, fmt.Sprintf("%s: %v", node.Name, err))
+			}
 		}
 	}
 	node.AutoMount = false
 	node.Archived = true
+	node.TabID = ""
 	updated, err := s.Store.Upsert(node)
 	if err != nil {
 		return ActionNodeResponse{}, err
 	}
+
+	var notice string
+	if len(notices) > 0 {
+		notice = "unmounted locally; delta thread archive note: " + strings.Join(notices, "; ")
+	}
 	return ActionNodeResponse{
-		Node:   s.buildNodeView(updated, false),
-		Notice: notice,
+		Node:                 s.buildNodeView(updated, false),
+		ArchivedChildren:     archivedChildren,
+		ArchivedSubthreadIDs: archivedSubthreads,
+		Notice:               notice,
 	}, nil
 }
+
 
 func (s *Server) unarchiveWorktree(ctx context.Context, ref string) (ActionNodeResponse, error) {
 	node, ok := s.Store.Get(ref)

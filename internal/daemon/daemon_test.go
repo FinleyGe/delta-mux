@@ -1556,3 +1556,229 @@ esac
 		t.Fatalf("expected no worktree merge fallback when already up to date, calls=%q", string(callsRaw))
 	}
 }
+
+func TestArchiveParentCascadesToDescendants(t *testing.T) {
+	t.Setenv("DELTA_MUX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	dataDir := t.TempDir()
+	mountRoot := filepath.Join(t.TempDir(), "mnt")
+	if err := os.MkdirAll(mountRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	archiveLog := filepath.Join(t.TempDir(), "archive.log")
+	archivedState := filepath.Join(t.TempDir(), "archived.state")
+	bin := filepath.Join(t.TempDir(), "delta")
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = "--json" ]; then shift; fi
+CMD="$1 ${2:-}"
+is_arch() {
+  if [ -f "` + archivedState + `" ] && grep -qx "$1" "` + archivedState + `"; then
+    echo "true"
+  else
+    echo "false"
+  fi
+}
+case "$CMD" in
+  "thread tree")
+    printf '{"root_id":"th_root","root_name":"Root","threads":[{"id":"th_root","parent_id":"","name":"Root","archived":%s},{"id":"th_c1","parent_id":"th_root","name":"Child 1","archived":%s},{"id":"th_gc1","parent_id":"th_c1","name":"Grandchild 1","archived":%s},{"id":"th_c2","parent_id":"th_root","name":"Child 2","archived":true},{"id":"th_gc2","parent_id":"th_c2","name":"Grandchild 2","archived":%s},{"id":"th_c3","parent_id":"th_root","name":"Child 3","archived":%s},{"id":"th_remote_sub","parent_id":"th_root","name":"Remote Sub","archived":%s},{"id":"th_remote_arch","parent_id":"th_root","name":"Remote Archived","archived":true}],"next_cursor":null}\n' \
+      "$(is_arch th_root)" "$(is_arch th_c1)" "$(is_arch th_gc1)" "$(is_arch th_gc2)" "$(is_arch th_c3)" "$(is_arch th_remote_sub)"
+    ;;
+  "thread archive")
+    echo "$3" >> "` + archiveLog + `"
+    if [ "$3" = "th_fail_child" ]; then
+      echo '{"error":{"code":"err","message":"simulated remote failure"}}' >&2
+      exit 1
+    fi
+    echo "$3" >> "` + archivedState + `"
+    echo '{"operation":"archived"}'
+    ;;
+  "thread mount")
+    THREAD="$3"
+    OWNER="$5"
+    trap 'exit 0' TERM INT
+    echo '{"operation":"mounted","thread_id":"'"$THREAD"'","owner":"'"$OWNER"'","directory":"` + mountRoot + `","worktrees":[{"reference":"wt#t=1","name":"repo","directory":"` + mountRoot + `","state":"active"}]}'
+    while true; do sleep 1; done
+    ;;
+  *)
+    echo '{"error":{"code":"unknown","message":"unexpected: '"$*"'"}}' >&2
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dc, err := delta.NewClient(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fm := newFakeMux()
+	srv := NewServer("test", st, config.DefaultConfig(), dc, fm)
+	defer srv.stopAllMounts()
+
+	mustUpsert := func(n store.WorktreeNode) store.WorktreeNode {
+		t.Helper()
+		saved, err := st.Upsert(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !saved.Archived {
+			if err := os.MkdirAll(store.NodeEnvDir(dataDir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(store.NodeDirsFile(dataDir, saved.ID), []byte(mountRoot+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fm.tabs[saved.TabName] = "tab-" + saved.ID
+		}
+		return saved
+	}
+
+	root := mustUpsert(store.WorktreeNode{ID: "n_root", Name: "Root", RepoName: "repo", ThreadID: "th_root", TabName: "repo/root", AutoMount: true})
+	c1 := mustUpsert(store.WorktreeNode{ID: "n_c1", ParentID: root.ID, Name: "Child 1", RepoName: "repo", ThreadID: "th_c1", TabName: "repo/c1", AutoMount: true})
+	gc1 := mustUpsert(store.WorktreeNode{ID: "n_gc1", ParentID: c1.ID, Name: "Grandchild 1", RepoName: "repo", ThreadID: "th_gc1", TabName: "repo/gc1", AutoMount: true})
+	c2 := mustUpsert(store.WorktreeNode{ID: "n_c2", ParentID: root.ID, Name: "Child 2", RepoName: "repo", ThreadID: "th_c2", TabName: "repo/c2", Archived: true})
+	gc2 := mustUpsert(store.WorktreeNode{ID: "n_gc2", ParentID: c2.ID, Name: "Grandchild 2", RepoName: "repo", ThreadID: "th_gc2", TabName: "repo/gc2", AutoMount: true})
+	// c3 has no local ParentID yet, but Delta's thread tree links th_c3 -> th_root.
+	c3 := mustUpsert(store.WorktreeNode{ID: "n_c3", Name: "Child 3", RepoName: "repo", ThreadID: "th_c3", TabName: "repo/c3", AutoMount: true})
+	other := mustUpsert(store.WorktreeNode{ID: "n_other", Name: "Other Root", RepoName: "repo", ThreadID: "th_other", TabName: "repo/other", AutoMount: true})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Mount root, c1, gc1, and c3 so we verify mounts stop on cascade archive.
+	for _, n := range []store.WorktreeNode{root, c1, gc1, c3} {
+		if _, err := srv.ensureMounted(ctx, n); err != nil {
+			t.Fatalf("mount %s failed: %v", n.ID, err)
+		}
+	}
+
+	// 1. Archiving branch c1 cascades to gc1 ONLY (never touches parent root, siblings, or unrelated nodes).
+	respBranch, err := srv.archiveWorktree(ctx, c1.ID)
+	if err != nil {
+		t.Fatalf("archive c1 failed: %v", err)
+	}
+	if !respBranch.Node.Node.Archived || len(respBranch.ArchivedChildren) != 1 || respBranch.ArchivedChildren[0].Node.ID != gc1.ID {
+		t.Fatalf("unexpected branch archive response: %+v", respBranch)
+	}
+	if len(respBranch.ArchivedSubthreadIDs) != 0 {
+		t.Fatalf("expected no remote subthreads for c1, got %v", respBranch.ArchivedSubthreadIDs)
+	}
+	if srv.isMounted(c1.ID) || srv.isMounted(gc1.ID) {
+		t.Fatal("expected c1 and gc1 mounts to be stopped")
+	}
+	if !srv.isMounted(root.ID) || !srv.isMounted(c3.ID) {
+		t.Fatal("expected root and sibling c3 to remain mounted")
+	}
+	if gotRoot, _ := st.Get(root.ID); gotRoot.Archived {
+		t.Fatal("parent root must not be archived when archiving child c1")
+	}
+	if gotGC2, _ := st.Get(gc2.ID); gotGC2.Archived {
+		t.Fatal("cousin gc2 must not be archived when archiving c1")
+	}
+	if _, err := os.Stat(store.NodeDirsFile(dataDir, gc1.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected gc1 dirs file removed, err=%v", err)
+	}
+	branchLogRaw, _ := os.ReadFile(archiveLog)
+	branchOrder := strings.Fields(string(branchLogRaw))
+	if len(branchOrder) != 2 || branchOrder[0] != "th_gc1" || branchOrder[1] != "th_c1" {
+		t.Fatalf("expected post-order archive [th_gc1 th_c1], got %v", branchOrder)
+	}
+
+	// 2. Archiving root cascades to gc2 (through archived intermediate c2), c3 (discovered via Delta thread tree),
+	// and th_remote_sub (Delta-only unarchived subthread), while skipping already-archived c1/gc1/c2/th_remote_arch
+	// and leaving unrelated other untouched.
+	if err := os.WriteFile(archiveLog, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	respRoot, err := srv.archiveWorktree(ctx, root.ID)
+	if err != nil {
+		t.Fatalf("archive root failed: %v", err)
+	}
+	if !respRoot.Node.Node.Archived || respRoot.Node.Mounted {
+		t.Fatalf("expected archived & unmounted root: %+v", respRoot)
+	}
+	archivedChildIDs := make(map[string]bool, len(respRoot.ArchivedChildren))
+	for _, ch := range respRoot.ArchivedChildren {
+		archivedChildIDs[ch.Node.ID] = true
+		if !ch.Node.Archived || ch.Node.AutoMount {
+			t.Fatalf("expected archived child view: %+v", ch)
+		}
+	}
+	if len(archivedChildIDs) != 2 || !archivedChildIDs[gc2.ID] || !archivedChildIDs[c3.ID] {
+		t.Fatalf("expected archived children [n_gc2, n_c3], got %+v", respRoot.ArchivedChildren)
+	}
+	if len(respRoot.ArchivedSubthreadIDs) != 1 || respRoot.ArchivedSubthreadIDs[0] != "th_remote_sub" {
+		t.Fatalf("expected ArchivedSubthreadIDs=[th_remote_sub], got %v", respRoot.ArchivedSubthreadIDs)
+	}
+	if srv.isMounted(root.ID) || srv.isMounted(c3.ID) {
+		t.Fatal("expected root and c3 mounts to be stopped")
+	}
+	if gotOther, _ := st.Get(other.ID); gotOther.Archived {
+		t.Fatal("unrelated other root must remain unarchived")
+	}
+	for _, closedName := range []string{"repo/root", "repo/c1", "repo/gc1", "repo/gc2", "repo/c3"} {
+		if _, open := fm.tabs[closedName]; open {
+			t.Fatalf("expected tab %q to be closed", closedName)
+		}
+	}
+	if _, open := fm.tabs["repo/other"]; !open {
+		t.Fatal("expected unrelated tab repo/other to remain open")
+	}
+	rootLogRaw, _ := os.ReadFile(archiveLog)
+	rootOrder := strings.Fields(string(rootLogRaw))
+	// Expected: gc2, c3, th_remote_sub archived before th_root; already-archived c1/gc1/c2/th_remote_arch skipped.
+	if len(rootOrder) != 4 || rootOrder[len(rootOrder)-1] != "th_root" {
+		t.Fatalf("expected 4 Delta archive calls ending with th_root, got %v", rootOrder)
+	}
+	seenRootArchived := map[string]bool{}
+	for _, tid := range rootOrder {
+		seenRootArchived[tid] = true
+	}
+	for _, want := range []string{"th_gc2", "th_c3", "th_remote_sub", "th_root"} {
+		if !seenRootArchived[want] {
+			t.Fatalf("expected %q to be archived in Delta, got %v", want, rootOrder)
+		}
+	}
+	for _, unwanted := range []string{"th_c1", "th_gc1", "th_c2", "th_remote_arch", "th_other"} {
+		if seenRootArchived[unwanted] {
+			t.Fatalf("did not expect %q to be archived on root cascade, got %v", unwanted, rootOrder)
+		}
+	}
+
+	// 3. Partial Delta failure on a child still archives locally, continues to parent, and reports notice.
+	failParent := mustUpsert(store.WorktreeNode{ID: "n_fp", Name: "Fail Parent", RepoName: "repo", ThreadID: "th_fp", TabName: "repo/fp"})
+	failChild := mustUpsert(store.WorktreeNode{ID: "n_fc", ParentID: failParent.ID, Name: "Fail Child", RepoName: "repo", ThreadID: "th_fail_child", TabName: "repo/fc"})
+	respPartial, err := srv.archiveWorktree(ctx, failParent.ID)
+	if err != nil {
+		t.Fatalf("partial archive should not fail locally: %v", err)
+	}
+	if !respPartial.Node.Node.Archived {
+		t.Fatal("expected failParent archived locally")
+	}
+	if gotFC, _ := st.Get(failChild.ID); !gotFC.Archived {
+		t.Fatal("expected failChild archived locally despite Delta error")
+	}
+	if !strings.Contains(respPartial.Notice, "Fail Child") {
+		t.Fatalf("expected notice to mention failed child, got %q", respPartial.Notice)
+	}
+}
+
+func TestCollectLocalDescendantsCycleSafe(t *testing.T) {
+	nodes := []store.WorktreeNode{
+		{ID: "a", ParentID: "b"},
+		{ID: "b", ParentID: "a"},
+		{ID: "c", ParentID: "b"},
+	}
+	got := collectLocalDescendants(nodes, "a")
+	if len(got) != 2 || got[0].ID != "c" || got[1].ID != "b" {
+		t.Fatalf("expected cycle-safe post-order [c b], got %+v", got)
+	}
+}
+

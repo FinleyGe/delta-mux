@@ -986,3 +986,42 @@ func TestGroupModePersistence(t *testing.T) {
 		t.Fatalf("expected fallback to GroupByTag on corrupt prefs, got %v", m4.groupMode)
 	}
 }
+
+func TestArchiveConfirmShowsActiveChildCount(t *testing.T) {
+	nodes := append(sampleNodes(),
+		daemon.NodeView{
+			Node: store.WorktreeNode{
+				ID:       "wt_grandchild",
+				ParentID: "wt_archived", // Active grandchild beneath an already-archived child.
+				Name:     "Grandchild",
+				RepoName: "FastGPT",
+			},
+		},
+	)
+	if got := activeDescendantCount(nodes, "wt_root1"); got != 2 {
+		t.Fatalf("expected 2 active descendants (wt_child1 + wt_grandchild), got %d", got)
+	}
+	if got := activeDescendantCount(nodes, "wt_child1"); got != 0 {
+		t.Fatalf("expected 0 active descendants for leaf wt_child1, got %d", got)
+	}
+
+	m := New(Options{DataDir: t.TempDir()})
+	m.width = 100
+	m.height = 30
+	m.state = daemon.StateSnapshot{Nodes: nodes}
+
+	// Parent with 2 active descendants shows cascade notice in modal.
+	m.targetNode = nodes[0]
+	m.modal = modalArchiveConfirm
+	view := m.View()
+	if !strings.Contains(view, "and 2 child worktrees?") || !strings.Contains(view, "archives 2 active child worktrees") {
+		t.Fatalf("expected parent archive confirm modal to mention 2 child worktrees, got:\n%s", view)
+	}
+
+	// Leaf node shows standard single-node prompt.
+	m.targetNode = nodes[1]
+	viewLeaf := m.View()
+	if strings.Contains(viewLeaf, "child worktree") {
+		t.Fatalf("did not expect leaf archive confirm modal to mention child worktrees, got:\n%s", viewLeaf)
+	}
+}

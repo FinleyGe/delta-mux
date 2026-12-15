@@ -20,7 +20,7 @@ Inspired by Delta's threads sidebar, with one strict rule: **every sidebar item 
 - **Hierarchical Collapsible Tree Sidebar**: Grouped by **Tag** (`Feat`, `Perf`, `Untagged`) or **Repo** (toggle with `g`), with parent → child hierarchy navigation (`j/k` within the current level, `h/l` across parent/child levels), live multi-repo git dirty indicators, and fuzzy filtering (`/`).
 - **Configurable Agent Presets & Auto Fork Handoff**: Define presets (`agy`, `claude`, `codex`, `omp`, `shell`, or custom scripts) and per-repo defaults in `~/.config/delta-mux/config.toml`. Forking automatically generates a `handoff.md` (parent thread summary + `git diff --stat` + subtask prompt) exposed via `$WT_HANDOFF_FILE`.
 - **Diff Preview & Merge with Conflict Handoff**: Preview merges with `delta worktree diff --merge` inside a scrollable colored diff viewer (`d`), merge into parent (`m`), and on conflicts automatically copy a ready-to-paste conflict resolution prompt to your clipboard (`pbcopy`) and jump straight to the parent tab.
-- **Safe Archive & Unmount (No Delete)**: Archiving (`a`) closes the Zellij tab, gracefully unmounts (`SIGTERM` so pending edits upload), and archives the Delta thread while preserving full history.
+- **Safe Archive & Unmount (No Delete)**: Archiving (`a`) closes the Zellij tab, gracefully unmounts (`SIGTERM` so pending edits upload), and archives the Delta thread — automatically cascading to any active child threads — while preserving full history.
 
 ## Requirements
 
@@ -79,7 +79,7 @@ delta-mux
 | `d` | Preview merge diff (`child → parent`) or local git diff (`root`) |
 | `m` | Merge forked child into parent (copies conflict prompt on conflicts) |
 | `x` / `u` | Unmount selected worktree & close tab without archiving (or unarchive when archived) |
-| `a` | Archive & unmount (preserves Delta history) |
+| `a` | Archive & unmount (also archives active child threads; preserves Delta history) |
 | `p` | Switch startup preset for the selected worktree |
 | `o` | Open worktree thread in Delta Desktop |
 | `t` | Edit worktree tag/group |
@@ -124,7 +124,8 @@ delta-mux ls [--all] [--json]                                 # List tracked wor
 delta-mux diff pkce-tests                                     # Preview merge diff or local git diff
 delta-mux merge pkce-tests                                    # Merge child worktree into parent
 delta-mux unmount oauth-pkce                                  # Stop mount & close tab (keep Delta thread active)
-delta-mux archive oauth-pkce                                  # Gracefully unmount & archive thread
+delta-mux archive oauth-pkce                                  # Gracefully unmount & archive thread (+ child threads)
+
 delta-mux unarchive oauth-pkce                                # Restore archived worktree & remount
 delta-mux open oauth-pkce                                     # Open thread in Delta Desktop
 delta-mux rename oauth-pkce "OAuth PKCE Flow"                 # Rename worktree & sync Delta thread title (or --auto)

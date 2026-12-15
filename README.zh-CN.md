@@ -20,7 +20,7 @@
 - **类 Delta 分层可折叠侧边栏**：支持按 **Tag**（`Feat`、`Perf`、`Untagged`）或 **Repo** 分组（`g` 切换），支持分层级导航（`j/k` 同级移动，`h/l` 进入/返回父子层级）、实时多仓库 Git 变更状态以及模糊搜索（`/`）。
 - **可配置的 Agent 预设与自动 Fork Handoff**：在 `~/.config/delta-mux/config.toml` 中自定义启动预设（`agy`、`claude`、`codex`、`omp`、`shell` 或任意脚本）及仓库级默认配置。Fork 子工作区时自动生成 `handoff.md`（包含父线程摘要、`git diff --stat` 与子任务提示词），并通过 `$WT_HANDOFF_FILE` 传递给 Agent。
 - **合并前彩色 Diff 预览与冲突自动交接**：按 `d` 在 TUI 内直接预览 `delta worktree diff --merge` 彩色差异；按 `m` 合并回父工作区，若出现冲突会自动将现成的冲突解决提示词复制到剪贴板（`pbcopy`）并跳转到父工作区 Tab。
-- **安全归档与卸载（绝不删历史）**：按 `a` 归档时自动关闭 Zellij Tab、优雅卸载挂载（发送 `SIGTERM` 确保本地变更先上传同步），并归档 Delta 线程，完整保留历史记录，随时可用 `u` 恢复。
+- **安全归档与卸载（绝不删历史）**：按 `a` 归档时自动关闭 Zellij Tab、优雅卸载挂载（发送 `SIGTERM` 确保本地变更先上传同步），并归档 Delta 线程（归档父线程时同步一并归档所有活跃子线程），完整保留历史记录，随时可用 `u` 恢复。
 
 ## 环境要求
 
@@ -79,7 +79,7 @@ delta-mux
 | `d` | 预览合并 Diff（子工作区 → 父工作区）或本地 Git Diff（根工作区） |
 | `m` | 将子工作区合并回父工作区（有冲突时自动复制冲突解决提示词） |
 | `x` / `u` | 仅卸载本地挂载并关闭 Tab（不归档）/ 恢复已归档工作区 |
-| `a` | 归档并优雅卸载（完整保留 Delta 历史） |
+| `a` | 归档并优雅卸载（同时归档活跃子线程，完整保留 Delta 历史） |
 | `p` | 切换所选工作区的启动预设 |
 | `o` | 在 Delta Desktop 中打开对应线程 |
 | `t` | 编辑工作区 Tag / 分组 |
@@ -124,7 +124,7 @@ delta-mux ls [--all] [--json]                                 # 查看所有工�
 delta-mux diff pkce-tests                                     # 预览合并或本地 Diff
 delta-mux merge pkce-tests                                    # 合并子工作区到父工作区
 delta-mux unmount oauth-pkce                                  # 停止挂载并关闭 Tab（保持 Delta 线程活跃）
-delta-mux archive oauth-pkce                                  # 优雅卸载并归档线程
+delta-mux archive oauth-pkce                                  # 优雅卸载并归档线程（含子线程）
 delta-mux unarchive oauth-pkce                                # 恢复已归档工作区并重新挂载
 delta-mux open oauth-pkce                                     # 在 Delta Desktop 中打开线程
 delta-mux rename oauth-pkce "OAuth PKCE Flow"                 # 重命名工作区并同步 Delta thread 标题（支持 --auto 恢复自动）

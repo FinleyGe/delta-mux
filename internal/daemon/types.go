@@ -8,8 +8,7 @@ import (
 
 // DaemonAPIVersion is bumped whenever daemon IPC routes or schemas change incompatibly.
 // Clients automatically replace stale daemons running an older API version.
-const DaemonAPIVersion = 18
-
+const DaemonAPIVersion = 19
 
 // HealthResponse is returned by GET /health.
 type HealthResponse struct {
@@ -114,10 +113,13 @@ type ForkWorktreeRequest struct {
 
 // ActionNodeResponse returns the updated NodeView plus optional non-fatal notice.
 type ActionNodeResponse struct {
-	Node      NodeView `json:"node"`
-	TabOpened bool     `json:"tab_opened"`
-	Notice    string   `json:"notice,omitempty"`
+	Node                 NodeView   `json:"node"`
+	ArchivedChildren     []NodeView `json:"archived_children,omitempty"`
+	ArchivedSubthreadIDs []string   `json:"archived_subthread_ids,omitempty"`
+	TabOpened            bool       `json:"tab_opened"`
+	Notice               string     `json:"notice,omitempty"`
 }
+
 
 // DiffResponse is returned by GET /api/worktrees/{id}/diff.
 type DiffResponse struct {
