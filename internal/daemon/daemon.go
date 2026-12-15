@@ -127,6 +127,38 @@ func (s *Server) syncThreadTitleAsync(threadID, title string) {
 	}()
 }
 
+func (s *Server) syncNodeTabName(ctx context.Context, node *store.WorktreeNode) bool {
+	if node == nil {
+		return false
+	}
+	desired := uniqueTabNameForNode(s.Store, node.ID, node.RepoName, node.Name)
+	if desired == "" || desired == node.TabName {
+		return false
+	}
+	oldTabName := node.TabName
+	oldTabID := node.TabID
+	if s.Mux == nil || (oldTabName == "" && oldTabID == "") {
+		node.TabName = desired
+		return true
+	}
+	tabCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	handle, err := s.Mux.RenameTab(tabCtx, mux.TabHandle{Name: oldTabName, ID: oldTabID}, desired)
+	if err != nil {
+		if !s.isTabOpen(ctx, oldTabName) {
+			node.TabName = desired
+			node.TabID = ""
+			return true
+		}
+		return false
+	}
+	node.TabName = desired
+	if handle.ID != "" {
+		node.TabID = handle.ID
+	}
+	return true
+}
+
 func (s *Server) markInitialSyncDone() {
 	s.syncStateMu.Lock()
 	if !s.initialSyncDone {
@@ -472,10 +504,18 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 					if cur, exists := s.Store.Get(views[i].Node.ID); exists && cur.EffectiveNameSource() == store.NameSourceAuto {
 						cur.Name = bestTitle
 						cur.NameSource = store.NameSourceAuto
+						s.syncNodeTabName(r.Context(), &cur)
 						if updated, uErr := s.Store.Upsert(cur); uErr == nil {
 							views[i].Node = updated
 							s.syncThreadTitleAsync(updated.ThreadID, bestTitle)
 						}
+					}
+				}
+			}
+			if desiredTab := uniqueTabNameForNode(s.Store, views[i].Node.ID, views[i].Node.RepoName, views[i].Node.Name); desiredTab != "" && desiredTab != views[i].Node.TabName {
+				if cur, exists := s.Store.Get(views[i].Node.ID); exists && s.syncNodeTabName(r.Context(), &cur) {
+					if updated, uErr := s.Store.Upsert(cur); uErr == nil {
+						views[i].Node = updated
 					}
 				}
 			}
@@ -832,6 +872,7 @@ func (s *Server) handleWorktreeAction(w http.ResponseWriter, r *http.Request) {
 		}
 		node.Name = newName
 		node.NameSource = store.NameSourceManual
+		s.syncNodeTabName(r.Context(), &node)
 		updated, err := s.Store.Upsert(node)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
@@ -847,8 +888,9 @@ func (s *Server) handleWorktreeAction(w http.ResponseWriter, r *http.Request) {
 				s.titleSyncMu.Unlock()
 			}
 		}
+		tabOpen := s.isTabOpen(r.Context(), updated.TabName)
 		writeJSON(w, http.StatusOK, ActionNodeResponse{
-			Node:   s.buildNodeView(updated, false),
+			Node:   s.buildNodeView(updated, tabOpen),
 			Notice: notice,
 		})
 
@@ -2800,16 +2842,29 @@ func pickWorktreeRef(list []delta.WorktreeListEntry, repoName string) string {
 }
 
 func uniqueTabName(st *store.Store, repoName, name string) string {
-	base := name
-	if repoName != "" {
-		base = repoName + "/" + name
+	return uniqueTabNameForNode(st, "", repoName, name)
+}
+
+func uniqueTabNameForNode(st *store.Store, selfID, repoName, name string) string {
+	base := strings.TrimSpace(name)
+	if base == "" {
+		return ""
 	}
-	if _, exists := st.Get(base); !exists {
+	if repoName != "" {
+		base = repoName + "/" + base
+	}
+	isTaken := func(candidate string) bool {
+		if existing, exists := st.Get(candidate); exists && existing.ID != selfID {
+			return true
+		}
+		return false
+	}
+	if !isTaken(base) {
 		return base
 	}
 	for i := 2; i < 100; i++ {
 		candidate := fmt.Sprintf("%s-%d", base, i)
-		if _, exists := st.Get(candidate); !exists {
+		if !isTaken(candidate) {
 			return candidate
 		}
 	}
@@ -3075,8 +3130,10 @@ treeLoop:
 			if existing.EffectiveNameSource() == store.NameSourceAuto &&
 				!store.IsGenericName(displayName) && existing.Name != displayName {
 				existing.Name = displayName
+				s.syncNodeTabName(ctx, &existing)
 				changed = true
 			}
+
 			if existing.Source == "synced" && existing.Archived {
 				existing.Archived = false
 				changed = true

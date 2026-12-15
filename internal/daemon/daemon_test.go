@@ -79,6 +79,19 @@ func (f *fakeMux) getOpenedPanes() []mux.PaneSpec {
 	return out
 }
 func (f *fakeMux) FocusTab(_ context.Context, _ mux.TabHandle) error { return nil }
+func (f *fakeMux) RenameTab(_ context.Context, h mux.TabHandle, newName string) (mux.TabHandle, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := h.ID
+	if existingID, ok := f.tabs[h.Name]; ok {
+		delete(f.tabs, h.Name)
+		if id == "" {
+			id = existingID
+		}
+		f.tabs[newName] = id
+	}
+	return mux.TabHandle{Name: newName, ID: id}, nil
+}
 func (f *fakeMux) CloseTab(_ context.Context, h mux.TabHandle) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

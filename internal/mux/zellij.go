@@ -919,6 +919,52 @@ func (z *ZellijDriver) FocusTab(ctx context.Context, handle TabHandle) error {
 	return err
 }
 
+// RenameTab renames an open Zellij tab by tab ID without stealing focus.
+// When handle.ID is empty or stale, it resolves the tab ID from `list-panes --json`
+// matching handle.Name. If no matching open tab exists, it returns newName without error.
+func (z *ZellijDriver) RenameTab(ctx context.Context, handle TabHandle, newName string) (TabHandle, error) {
+	newName = strings.TrimSpace(newName)
+	if newName == "" {
+		return handle, fmt.Errorf("new tab name is empty")
+	}
+	if handle.Name == newName {
+		return handle, nil
+	}
+	resolveByName := func() string {
+		if strings.TrimSpace(handle.Name) == "" {
+			return ""
+		}
+		panes, err := z.ListPanes(ctx)
+		if err != nil {
+			return ""
+		}
+		for _, p := range panes {
+			if p.TabName == handle.Name && p.TabID >= 0 {
+				return strconv.Itoa(p.TabID)
+			}
+		}
+		return ""
+	}
+
+	tabID := strings.TrimSpace(handle.ID)
+	if tabID == "" {
+		tabID = resolveByName()
+	}
+	if tabID == "" {
+		return TabHandle{Name: newName}, nil
+	}
+	if _, err := z.runAction(ctx, "rename-tab", "--tab-id", tabID, newName); err != nil {
+		if retryID := resolveByName(); retryID != "" && retryID != tabID {
+			if _, retryErr := z.runAction(ctx, "rename-tab", "--tab-id", retryID, newName); retryErr == nil {
+				return TabHandle{Name: newName, ID: retryID}, nil
+			}
+		}
+		return handle, err
+	}
+	return TabHandle{Name: newName, ID: tabID}, nil
+}
+
+
 // EnsureTab focuses the worktree tab if already open, or spawns a new Zellij tab running the launcher script.
 func (z *ZellijDriver) EnsureTab(ctx context.Context, spec TabSpec) (TabHandle, error) {
 	tabs, err := z.ListTabs(ctx)

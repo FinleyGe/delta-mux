@@ -762,3 +762,57 @@ func TestAttachCommandWithOptionsRuntimeOverlay(t *testing.T) {
 		t.Fatalf("native delta-mux binding must skip --config, got: %v", cmdExisting.Args)
 	}
 }
+
+func TestZellijDriverRenameTab(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "zellij.log")
+	fakeBin := filepath.Join(dir, "zellij")
+	script := `#!/bin/sh
+set -eu
+echo "$*" >> "` + logFile + `"
+case "$*" in
+  *"list-sessions"*)
+    printf '%s\n' 'delta-mux'
+    ;;
+  *"list-panes --json"*)
+    printf '%s\n' '[{"id":1,"tab_id":42,"tab_name":"delta-mux/New Thread","title":"zsh"}]'
+    ;;
+  *"rename-tab --tab-id"*)
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	drv := NewZellijDriver(fakeBin, "delta-mux", dir)
+
+	// 1. When handle.ID is empty, resolves tab_id via list-panes --json without stealing focus.
+	h, err := drv.RenameTab(context.Background(), TabHandle{Name: "delta-mux/New Thread"}, "delta-mux/Auto Title")
+	if err != nil {
+		t.Fatalf("RenameTab (resolve by name) failed: %v", err)
+	}
+	if h.ID != "42" || h.Name != "delta-mux/Auto Title" {
+		t.Fatalf("unexpected handle: %+v", h)
+	}
+
+	// 2. When handle.ID is known, renames directly by --tab-id.
+	h2, err := drv.RenameTab(context.Background(), TabHandle{Name: "delta-mux/Auto Title", ID: "42"}, "delta-mux/Manual Title")
+	if err != nil {
+		t.Fatalf("RenameTab (by ID) failed: %v", err)
+	}
+	if h2.ID != "42" || h2.Name != "delta-mux/Manual Title" {
+		t.Fatalf("unexpected handle2: %+v", h2)
+	}
+
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(raw)
+	if !strings.Contains(logText, "action rename-tab --tab-id 42 delta-mux/Auto Title") {
+		t.Fatalf("expected rename-tab for Auto Title:\n%s", logText)
+	}
+	if !strings.Contains(logText, "action rename-tab --tab-id 42 delta-mux/Manual Title") {
+		t.Fatalf("expected rename-tab for Manual Title:\n%s", logText)
+	}
+}

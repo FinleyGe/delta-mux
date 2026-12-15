@@ -58,6 +58,8 @@ type MuxDriver interface {
 	EnsureTab(ctx context.Context, spec TabSpec) (TabHandle, error)
 	OpenPane(ctx context.Context, spec PaneSpec) error
 	FocusTab(ctx context.Context, handle TabHandle) error
+	RenameTab(ctx context.Context, handle TabHandle, newName string) (TabHandle, error)
 	CloseTab(ctx context.Context, handle TabHandle) error
+
 	ListTabs(ctx context.Context) ([]string, error)
 }
