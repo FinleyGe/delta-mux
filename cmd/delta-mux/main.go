@@ -253,12 +253,16 @@ func cmdTUI(args []string) error {
 		return err
 	}
 
+	currentNodeID, currentTabID, currentTabName := detectCurrentTabForTUI(sigCtx, cfg.ZellijSession)
 	err = tui.Run(tui.Options{
-		Client:        client,
-		DataDir:       config.DataDir(),
-		CloseOnSelect: *closeOnSelect,
-		Theme:         cfg.Theme,
-		Context:       sigCtx,
+		Client:         client,
+		DataDir:        config.DataDir(),
+		CloseOnSelect:  *closeOnSelect,
+		Theme:          cfg.Theme,
+		Context:        sigCtx,
+		CurrentNodeID:  currentNodeID,
+		CurrentTabID:   currentTabID,
+		CurrentTabName: currentTabName,
 	})
 	if err == nil {
 		closeSelf = true
@@ -347,14 +351,14 @@ func cmdNew(args []string) error {
 }
 
 func cmdAttach(args []string) error {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return fmt.Errorf("usage: delta-mux attach <target> [--repo <path>] [--rev <rev>]")
+	target, rest, ok := resolveTargetArg(args)
+	if !ok {
+		return fmt.Errorf("usage: delta-mux attach [<target>] [--repo <path>] [--rev <rev>]")
 	}
-	target := args[0]
 	fs := flag.NewFlagSet("attach", flag.ContinueOnError)
 	repo := fs.String("repo", "", "path to local git repository to attach (defaults to current directory)")
 	rev := fs.String("rev", "", "optional git revision (defaults to HEAD)")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(rest); err != nil {
 		return err
 	}
 	repoPath := strings.TrimSpace(*repo)
@@ -388,13 +392,13 @@ func cmdAttach(args []string) error {
 }
 
 func cmdDetach(args []string) error {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return fmt.Errorf("usage: delta-mux detach <target> <repo-name-or-ref>")
+	target, rest, ok := resolveTargetArg(args)
+	if !ok {
+		return fmt.Errorf("usage: delta-mux detach [<target>] <repo-name-or-ref>")
 	}
-	target := args[0]
 	fs := flag.NewFlagSet("detach", flag.ContinueOnError)
 	repo := fs.String("repo", "", "attached repository name or worktree ref to detach")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(rest); err != nil {
 		return err
 	}
 	spec := strings.TrimSpace(*repo)
@@ -424,18 +428,76 @@ func cmdDetach(args []string) error {
 	return nil
 }
 
-func cmdFork(args []string) error {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return fmt.Errorf("usage: delta-mux fork <target> --name <name> [--tag <tag>] [--prompt <text>] [--preset <p>]")
+func currentTabTarget() string {
+	if id := strings.TrimSpace(os.Getenv("DELTA_MUX_NODE_ID")); id != "" {
+		return id
 	}
-	target := args[0]
+	return strings.TrimSpace(os.Getenv("WT_THREAD_ID"))
+}
+
+func resolveTargetArg(args []string) (target string, rest []string, ok bool) {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		if cur := currentTabTarget(); cur != "" {
+			return cur, args, true
+		}
+		return "", args, false
+	}
+	if args[0] == "." {
+		if cur := currentTabTarget(); cur != "" {
+			return cur, args[1:], true
+		}
+		return "", args[1:], false
+	}
+	return args[0], args[1:], true
+}
+
+func detectCurrentTabForTUI(ctx context.Context, defaultSession string) (nodeID, tabID, tabName string) {
+	if cur := currentTabTarget(); cur != "" {
+		return cur, "", ""
+	}
+	rawPaneID := strings.TrimSpace(os.Getenv("ZELLIJ_PANE_ID"))
+	if rawPaneID == "" {
+		return "", "", ""
+	}
+	paneID, ok := mux.ParsePaneID(rawPaneID)
+	if !ok {
+		return "", "", ""
+	}
+	session := strings.TrimSpace(os.Getenv("ZELLIJ_SESSION_NAME"))
+	if session == "" {
+		session = defaultSession
+	}
+	drv := mux.NewZellijDriver("", session, store.LauncherDir(config.DataDir()))
+	pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	panes, err := drv.ListPanes(pCtx)
+	if err != nil {
+		return "", "", ""
+	}
+	for _, p := range panes {
+		if p.ID == paneID && !p.IsPlugin {
+			tid := ""
+			if p.TabID >= 0 {
+				tid = fmt.Sprintf("%d", p.TabID)
+			}
+			return "", tid, strings.TrimSpace(p.TabName)
+		}
+	}
+	return "", "", ""
+}
+
+func cmdFork(args []string) error {
+	target, rest, ok := resolveTargetArg(args)
+	if !ok {
+		return fmt.Errorf("usage: delta-mux fork [<target>] [--name <name>] [--tag <tag>] [--prompt <text>] [--preset <p>]")
+	}
 	fs := flag.NewFlagSet("fork", flag.ContinueOnError)
 	name := fs.String("name", "", "forked worktree name (optional, defaults to Fork)")
 	tag := fs.String("tag", "", "optional tag (inherits parent by default)")
 	prompt := fs.String("prompt", "", "subtask handoff prompt written into handoff.md")
 	preset := fs.String("preset", "", "startup preset")
 	noTab := fs.Bool("no-tab", false, "do not open a Zellij tab")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(rest); err != nil {
 		return err
 	}
 
@@ -519,8 +581,9 @@ func cmdList(args []string) error {
 }
 
 func cmdDiff(args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: delta-mux diff <id-or-name>")
+	target, _, ok := resolveTargetArg(args)
+	if !ok {
+		return fmt.Errorf("usage: delta-mux diff [<id-or-name>]")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -529,7 +592,7 @@ func cmdDiff(args []string) error {
 		return err
 	}
 	var resp daemon.DiffResponse
-	if err := client.GetJSON(ctx, "/api/worktrees/"+args[0]+"/diff", &resp); err != nil {
+	if err := client.GetJSON(ctx, "/api/worktrees/"+target+"/diff", &resp); err != nil {
 		return err
 	}
 	if resp.Mode == "merge" {
@@ -558,8 +621,9 @@ func cmdDiff(args []string) error {
 }
 
 func cmdMerge(args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: delta-mux merge <id-or-name>")
+	target, _, ok := resolveTargetArg(args)
+	if !ok {
+		return fmt.Errorf("usage: delta-mux merge [<id-or-name>]")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -568,7 +632,7 @@ func cmdMerge(args []string) error {
 		return err
 	}
 	var resp daemon.MergeResponse
-	if err := client.PostJSON(ctx, "/api/worktrees/"+args[0]+"/merge", nil, &resp); err != nil {
+	if err := client.PostJSON(ctx, "/api/worktrees/"+target+"/merge", nil, &resp); err != nil {
 		return err
 	}
 	fmt.Println(resp.Notice)
@@ -584,8 +648,9 @@ func cmdMerge(args []string) error {
 }
 
 func cmdUnmount(args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: delta-mux unmount <id-or-name>")
+	target, _, ok := resolveTargetArg(args)
+	if !ok {
+		return fmt.Errorf("usage: delta-mux unmount [<id-or-name>]")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -594,7 +659,7 @@ func cmdUnmount(args []string) error {
 		return err
 	}
 	var resp daemon.ActionNodeResponse
-	if err := client.PostJSON(ctx, "/api/worktrees/"+args[0]+"/unmount", nil, &resp); err != nil {
+	if err := client.PostJSON(ctx, "/api/worktrees/"+target+"/unmount", nil, &resp); err != nil {
 		return err
 	}
 	fmt.Printf("Unmounted %q (%s) (Delta thread kept active; press Enter to remount)\n", resp.Node.Node.Name, resp.Node.Node.ID)
@@ -602,8 +667,9 @@ func cmdUnmount(args []string) error {
 }
 
 func cmdArchive(args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: delta-mux archive <id-or-name>")
+	target, _, ok := resolveTargetArg(args)
+	if !ok {
+		return fmt.Errorf("usage: delta-mux archive [<id-or-name>]")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -612,7 +678,7 @@ func cmdArchive(args []string) error {
 		return err
 	}
 	var resp daemon.ActionNodeResponse
-	if err := client.PostJSON(ctx, "/api/worktrees/"+args[0]+"/archive", nil, &resp); err != nil {
+	if err := client.PostJSON(ctx, "/api/worktrees/"+target+"/archive", nil, &resp); err != nil {
 		return err
 	}
 	fmt.Printf("Archived & unmounted %q (%s)\n", resp.Node.Node.Name, resp.Node.Node.ID)
@@ -641,8 +707,9 @@ func cmdUnarchive(args []string) error {
 }
 
 func cmdOpen(args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: delta-mux open <id-or-name>")
+	target, _, ok := resolveTargetArg(args)
+	if !ok {
+		return fmt.Errorf("usage: delta-mux open [<id-or-name>]")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -650,7 +717,7 @@ func cmdOpen(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := client.PostJSON(ctx, "/api/worktrees/"+args[0]+"/open", nil, nil); err != nil {
+	if err := client.PostJSON(ctx, "/api/worktrees/"+target+"/open", nil, nil); err != nil {
 		return err
 	}
 	fmt.Println("Opened in Delta Desktop.")
@@ -658,13 +725,36 @@ func cmdOpen(args []string) error {
 }
 
 func cmdRename(args []string) error {
-	if len(args) < 2 || strings.HasPrefix(args[0], "-") {
-		return fmt.Errorf("usage: delta-mux rename <id-or-name> <new-title|--auto>")
+	if len(args) == 0 {
+		return fmt.Errorf("usage: delta-mux rename [<id-or-name>] <new-title|--auto>")
 	}
-	target := args[0]
+	var target string
+	var rest []string
+	switch {
+	case strings.HasPrefix(args[0], "-"):
+		cur := currentTabTarget()
+		if cur == "" {
+			return fmt.Errorf("usage: delta-mux rename <id-or-name> <new-title|--auto>")
+		}
+		target, rest = cur, args
+	case args[0] == ".":
+		cur := currentTabTarget()
+		if cur == "" || len(args) < 2 {
+			return fmt.Errorf("usage: delta-mux rename <id-or-name> <new-title|--auto>")
+		}
+		target, rest = cur, args[1:]
+	case len(args) == 1:
+		cur := currentTabTarget()
+		if cur == "" {
+			return fmt.Errorf("usage: delta-mux rename <id-or-name> <new-title|--auto>")
+		}
+		target, rest = cur, args
+	default:
+		target, rest = args[0], args[1:]
+	}
 	fs := flag.NewFlagSet("rename", flag.ContinueOnError)
 	auto := fs.Bool("auto", false, "restore automatic title syncing from agent sessions")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(rest); err != nil {
 		return err
 	}
 	req := daemon.RenameRequest{Auto: *auto}
@@ -1013,14 +1103,14 @@ func cmdSession(args []string) error {
 }
 
 func cmdSessionList(args []string) error {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return fmt.Errorf("usage: delta-mux session list <target> [--agent <name>] [--json]")
+	target, rest, ok := resolveTargetArg(args)
+	if !ok {
+		return fmt.Errorf("usage: delta-mux session list [<target>] [--agent <name>] [--json]")
 	}
-	target := args[0]
 	fs := flag.NewFlagSet("session list", flag.ContinueOnError)
 	agent := fs.String("agent", "", "filter by agent (agy, claude, codex, omp, ...)")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(rest); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -1230,15 +1320,15 @@ func cmdSessionPick(args []string) error {
 }
 
 func cmdResume(args []string) error {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return fmt.Errorf("usage: delta-mux resume <target> [--session <id>] [--agent <name>] [--last]")
+	target, rest, ok := resolveTargetArg(args)
+	if !ok {
+		return fmt.Errorf("usage: delta-mux resume [<target>] [--session <id>] [--agent <name>] [--last]")
 	}
-	target := args[0]
 	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
 	sessionID := fs.String("session", "", "explicit session ID to resume")
 	agent := fs.String("agent", "", "agent name (agy, claude, codex, omp, ...)")
 	last := fs.Bool("last", false, "resume the most recent session without prompting")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(rest); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)

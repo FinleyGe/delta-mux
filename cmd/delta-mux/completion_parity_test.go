@@ -75,6 +75,11 @@ func isArgsZero(expr ast.Expr) bool {
 	return ok && lit.Kind == token.INT && lit.Value == "0"
 }
 
+func isIdentNamed(expr ast.Expr, name string) bool {
+	id, ok := expr.(*ast.Ident)
+	return ok && id.Name == name
+}
+
 func isSliceFrom(expr ast.Expr, n int) bool {
 	sl, ok := expr.(*ast.SliceExpr)
 	if !ok || sl.Low == nil {
@@ -367,9 +372,9 @@ func extractFlagSets(t *testing.T, file *ast.File) map[string]parsedFlagSet {
 						if isSliceFrom(call.Args[0], 2) {
 							pfs.flagsAfterFirstPos = true
 						}
-					} else if isSliceFrom(call.Args[0], 1) {
+					} else if isSliceFrom(call.Args[0], 1) || isIdentNamed(call.Args[0], "rest") {
 						// Dedicated handler (top-level or subcommand already sliced by parent dispatcher),
-						// so args[1:] skips the first positional argument.
+						// so args[1:] (or `rest` from resolveTargetArg) skips the first positional argument.
 						pfs.flagsAfterFirstPos = true
 					}
 				}

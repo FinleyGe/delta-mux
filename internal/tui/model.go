@@ -21,18 +21,25 @@ import (
 
 // Options configures the Bubbletea TUI.
 type Options struct {
-	Client        *daemon.IPCClient
-	DataDir       string
-	CloseOnSelect bool
-	Theme         string
-	Context       context.Context
+	Client         *daemon.IPCClient
+	DataDir        string
+	CloseOnSelect  bool
+	Theme          string
+	Context        context.Context
+	CurrentNodeID  string
+	CurrentTabID   string
+	CurrentTabName string
 }
 
 // Model is the main Bubbletea state machine for delta-mux.
 type Model struct {
-	client        *daemon.IPCClient
-	dataDir       string
-	closeOnSelect bool
+	client         *daemon.IPCClient
+	dataDir        string
+	closeOnSelect  bool
+	initialNodeID  string
+	initialTabID   string
+	initialTabName string
+	initialApplied bool
 
 	width  int
 	height int
@@ -150,9 +157,12 @@ func New(opts Options) Model {
 	}
 
 	return Model{
-		client:        opts.Client,
-		dataDir:       opts.DataDir,
-		closeOnSelect: opts.CloseOnSelect,
+		client:         opts.Client,
+		dataDir:        opts.DataDir,
+		closeOnSelect:  opts.CloseOnSelect,
+		initialNodeID:  strings.TrimSpace(opts.CurrentNodeID),
+		initialTabID:   strings.TrimSpace(opts.CurrentTabID),
+		initialTabName: strings.TrimSpace(opts.CurrentTabName),
 		groupMode:     groupMode,
 		collapsed:     make(map[string]bool),
 		expandedNodes: make(map[string]bool),
@@ -234,6 +244,31 @@ func (m *Model) expandAncestorsFor(nodeID string) {
 		cur = parent
 	}
 	m.collapsed[groupKeyFor(cur, m.groupMode)] = false
+}
+
+func (m Model) resolveInitialNodeID() string {
+	if m.initialNodeID != "" {
+		for _, nv := range m.state.Nodes {
+			if nv.Node.ID == m.initialNodeID || nv.Node.ThreadID == m.initialNodeID {
+				return nv.Node.ID
+			}
+		}
+	}
+	if m.initialTabID != "" {
+		for _, nv := range m.state.Nodes {
+			if nv.Node.TabID != "" && nv.Node.TabID == m.initialTabID {
+				return nv.Node.ID
+			}
+		}
+	}
+	if m.initialTabName != "" {
+		for _, nv := range m.state.Nodes {
+			if nv.Node.TabName != "" && nv.Node.TabName == m.initialTabName {
+				return nv.Node.ID
+			}
+		}
+	}
+	return ""
 }
 
 func (m *Model) rebuildRows(keepSelectID string) {
@@ -348,7 +383,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.loadErr = ""
 		m.state = msg.state
-		m.rebuildRows("")
+		keepID := ""
+		if !m.initialApplied {
+			m.initialApplied = true
+			keepID = m.resolveInitialNodeID()
+		}
+		m.rebuildRows(keepID)
 		if msg.state.Syncing && !m.syncPollActive {
 			m.syncPollActive = true
 			return m, tea.Tick(1500*time.Millisecond, func(time.Time) tea.Msg {
