@@ -127,7 +127,8 @@ delta-mux unmount oauth-pkce                                  # Stop mount & clo
 delta-mux archive oauth-pkce                                  # Gracefully unmount & archive thread
 delta-mux unarchive oauth-pkce                                # Restore archived worktree & remount
 delta-mux open oauth-pkce                                     # Open thread in Delta Desktop
-delta-mux rename oauth-pkce "OAuth PKCE Flow"                 # Rename worktree & sync Delta thread title
+delta-mux rename oauth-pkce "OAuth PKCE Flow"                 # Rename worktree & sync Delta thread title (or --auto)
+
 delta-mux adopt <thread-id> [--name <name>] [--tag <tag>]     # Import an existing Delta thread
 delta-mux resume oauth-pkce [--session <id>] [--agent <name>] # Resume a previous agent session
 delta-mux session list oauth-pkce [--agent agy] [--json]      # List resumable sessions for a mounted worktree

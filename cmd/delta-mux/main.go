@@ -115,7 +115,7 @@ Worktree commands (every item = 1 isolated Delta thread with 1+ attached repos):
   delta-mux archive <target>       Archive & unmount (never deletes history)
   delta-mux unarchive <target>     Restore archived worktree & remount
   delta-mux open <target>          Open worktree thread in Delta Desktop
-  delta-mux rename <target> <name> Rename worktree & sync Delta thread title
+  delta-mux rename <target> <name|--auto> Rename worktree & sync Delta thread title (or restore auto)
   delta-mux adopt <thread-id> [--name <name>] [--tag <tag>] [--preset <p>]
   delta-mux resume <target> [--session <id>] [--agent <name>] [--last]
   delta-mux session list <target> [--agent <name>] [--json]
@@ -658,13 +658,22 @@ func cmdOpen(args []string) error {
 }
 
 func cmdRename(args []string) error {
-	if len(args) < 2 {
-		return fmt.Errorf("usage: delta-mux rename <id-or-name> <new-title>")
+	if len(args) < 2 || strings.HasPrefix(args[0], "-") {
+		return fmt.Errorf("usage: delta-mux rename <id-or-name> <new-title|--auto>")
 	}
 	target := args[0]
-	newName := strings.TrimSpace(strings.Join(args[1:], " "))
-	if newName == "" {
-		return fmt.Errorf("usage: delta-mux rename <id-or-name> <new-title>")
+	fs := flag.NewFlagSet("rename", flag.ContinueOnError)
+	auto := fs.Bool("auto", false, "restore automatic title syncing from agent sessions")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	req := daemon.RenameRequest{Auto: *auto}
+	if !*auto {
+		newName := strings.TrimSpace(strings.Join(fs.Args(), " "))
+		if newName == "" {
+			return fmt.Errorf("usage: delta-mux rename <id-or-name> <new-title|--auto>")
+		}
+		req.Name = newName
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -673,15 +682,20 @@ func cmdRename(args []string) error {
 		return err
 	}
 	var resp daemon.ActionNodeResponse
-	if err := client.PostJSON(ctx, "/api/worktrees/"+target+"/rename", daemon.RenameRequest{Name: newName}, &resp); err != nil {
+	if err := client.PostJSON(ctx, "/api/worktrees/"+target+"/rename", req, &resp); err != nil {
 		return err
 	}
-	fmt.Printf("Renamed %s -> %q\n", resp.Node.Node.ID, resp.Node.Node.Name)
+	if *auto {
+		fmt.Printf("Restored auto title for %s -> %q\n", resp.Node.Node.ID, resp.Node.Node.Name)
+	} else {
+		fmt.Printf("Renamed %s -> %q\n", resp.Node.Node.ID, resp.Node.Node.Name)
+	}
 	if resp.Notice != "" {
 		fmt.Fprintf(os.Stderr, "Note: %s\n", resp.Notice)
 	}
 	return nil
 }
+
 
 func cmdAdopt(args []string) error {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {

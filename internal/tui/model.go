@@ -663,15 +663,14 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "enter":
 			id := m.targetNode.Node.ID
 			name := strings.TrimSpace(m.renameInput.Value())
-			if name == "" {
-				m.toast = "Title cannot be empty"
-				m.toastErr = true
-				return m, nil
-			}
 			m.modal = modalNone
 			m.busy = true
+			if name == "" {
+				m.busyLabel = "Restoring auto title..."
+				return m, tea.Batch(m.spinner.Tick, m.renameNodeCmd(id, "", true))
+			}
 			m.busyLabel = "Renaming worktree..."
-			return m, tea.Batch(m.spinner.Tick, m.renameNodeCmd(id, name))
+			return m, tea.Batch(m.spinner.Tick, m.renameNodeCmd(id, name, false))
 		default:
 			var cmd tea.Cmd
 			m.renameInput, cmd = m.renameInput.Update(msg)
@@ -1343,16 +1342,19 @@ func (m Model) updateTagCmd(id, tag string) tea.Cmd {
 	}
 }
 
-func (m Model) renameNodeCmd(id, name string) tea.Cmd {
+func (m Model) renameNodeCmd(id, name string, auto bool) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		var resp daemon.ActionNodeResponse
-		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/rename", daemon.RenameRequest{Name: name}, &resp); err != nil {
+		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/rename", daemon.RenameRequest{Name: name, Auto: auto}, &resp); err != nil {
 			return actionDoneMsg{err: err}
 		}
-		toast := fmt.Sprintf("Renamed to %q", name)
+		toast := fmt.Sprintf("Renamed to %q", resp.Node.Node.Name)
+		if auto {
+			toast = fmt.Sprintf("Auto title enabled (%q)", resp.Node.Node.Name)
+		}
 		if resp.Notice != "" {
 			toast = resp.Notice
 		}
@@ -1479,11 +1481,13 @@ func (m Model) View() string {
 			styleMuted.Render("Enter save  ·  Esc cancel")
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, styleModal.Render(body))
 	case modalRename:
+		modeLabel := m.targetNode.Node.EffectiveNameSource()
 		body := styleModalTitle.Render("Rename Worktree") + "\n\n" +
-			styleMuted.Render("Current: "+m.targetNode.Node.Name) + "\n\n" +
+			styleMuted.Render(fmt.Sprintf("Current: %s  [%s]", m.targetNode.Node.Name, modeLabel)) + "\n\n" +
 			m.renameInput.View() + "\n\n" +
-			styleMuted.Render("Enter save  ·  Esc cancel")
+			styleMuted.Render("Enter save (empty = auto)  ·  Esc cancel")
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, styleModal.Render(body))
+
 	case modalUnmountConfirm:
 		body := styleModalTitle.Render("Unmount Worktree") + "\n\n" +
 			fmt.Sprintf("Unmount %q (%s)?\n\n", m.targetNode.Node.Name, m.targetNode.Node.RepoName) +

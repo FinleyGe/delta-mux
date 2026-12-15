@@ -860,14 +860,52 @@ func (s *Server) handleWorktreeAction(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
 			return
 		}
-		newName := strings.TrimSpace(req.Name)
-		if newName == "" {
-			writeErr(w, http.StatusBadRequest, "name is required")
-			return
-		}
 		node, ok := s.Store.Get(id)
 		if !ok {
 			writeErr(w, http.StatusNotFound, fmt.Sprintf("worktree %q not found", id))
+			return
+		}
+		notice := ""
+		if req.Auto {
+			node.NameSource = store.NameSourceAuto
+			dirs := node.AllMountDirs()
+			var disc []store.AgentSession
+			if len(dirs) > 0 {
+				discoveredMap := sessions.DiscoverForMountDirs(s.SessionPaths, dirs)
+				for _, d := range dirs {
+					disc = append(disc, discoveredMap[d]...)
+				}
+			}
+			merged := sessions.MergeSessions(node.Sessions, disc, dirs, "", "")
+			if bestTitle, found := sessions.PickBestTitle(merged); found {
+				node.Name = bestTitle
+				s.syncNodeTabName(r.Context(), &node)
+			}
+			updated, err := s.Store.Upsert(node)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if s.Delta != nil && strings.TrimSpace(updated.ThreadID) != "" && !store.IsGenericName(updated.Name) {
+				if err := s.Delta.ThreadUpdateTitle(r.Context(), updated.ThreadID, updated.Name); err != nil {
+					notice = fmt.Sprintf("Switched to auto title locally, but Delta thread title sync failed: %v", err)
+				} else {
+					s.titleSyncMu.Lock()
+					s.titleSyncLast[updated.ThreadID] = updated.Name
+					s.titleSyncMu.Unlock()
+				}
+			}
+			tabOpen := s.isTabOpen(r.Context(), updated.TabName)
+			writeJSON(w, http.StatusOK, ActionNodeResponse{
+				Node:   s.buildNodeView(updated, tabOpen),
+				Notice: notice,
+			})
+			return
+		}
+
+		newName := strings.TrimSpace(req.Name)
+		if newName == "" {
+			writeErr(w, http.StatusBadRequest, "name is required (or pass auto=true)")
 			return
 		}
 		node.Name = newName
@@ -878,7 +916,6 @@ func (s *Server) handleWorktreeAction(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		notice := ""
 		if s.Delta != nil && strings.TrimSpace(updated.ThreadID) != "" {
 			if err := s.Delta.ThreadUpdateTitle(r.Context(), updated.ThreadID, newName); err != nil {
 				notice = fmt.Sprintf("Renamed locally, but Delta thread title sync failed: %v", err)
@@ -893,6 +930,7 @@ func (s *Server) handleWorktreeAction(w http.ResponseWriter, r *http.Request) {
 			Node:   s.buildNodeView(updated, tabOpen),
 			Notice: notice,
 		})
+
 
 	case "preset":
 		if r.Method != http.MethodPost {

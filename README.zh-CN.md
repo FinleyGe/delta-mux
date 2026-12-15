@@ -127,7 +127,7 @@ delta-mux unmount oauth-pkce                                  # 停止挂载并�
 delta-mux archive oauth-pkce                                  # 优雅卸载并归档线程
 delta-mux unarchive oauth-pkce                                # 恢复已归档工作区并重新挂载
 delta-mux open oauth-pkce                                     # 在 Delta Desktop 中打开线程
-delta-mux rename oauth-pkce "OAuth PKCE Flow"                 # 重命名工作区并同步 Delta thread 标题
+delta-mux rename oauth-pkce "OAuth PKCE Flow"                 # 重命名工作区并同步 Delta thread 标题（支持 --auto 恢复自动）
 delta-mux adopt <thread-id> [--name <name>] [--tag <tag>]     # 接管已有的 Delta 线程
 delta-mux resume oauth-pkce [--session <id>] [--agent <name>] # 恢复当前挂载工作区的历史会话
 delta-mux session list oauth-pkce [--agent agy] [--json]      # 查看当前挂载工作区的可恢复会话列表
