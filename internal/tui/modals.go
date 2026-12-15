@@ -36,24 +36,19 @@ const (
 
 type newModalState struct {
 	repos         []daemon.RepoSuggestion
-	repoIdx       int
 	extraSelected map[string]bool
 	extraCursor   int
 	presets       []string
 	presetIdx     int
 	focus         int // 0=repo, 1=extraRepos, 2=name, 3=tag, 4=preset, 5=revision
-	repoInput     textinput.Model
+	repoBox       repoCombobox
 	nameInput     textinput.Model
 	tagInput      textinput.Model
 	revInput      textinput.Model
 }
 
 func initNewModal(repos []daemon.RepoSuggestion, presets []string, defaultPreset string) newModalState {
-	ri := textinput.New()
-	ri.Placeholder = "/path/to/git/repo"
-	ri.CharLimit = 256
-	ri.Width = 48
-	styleTextInput(&ri)
+	rb := newRepoCombobox(repos, "/path/to/git/repo or filter...", 48, true)
 
 	ni := textinput.New()
 	ni.Placeholder = "New Thread (optional)"
@@ -86,19 +81,17 @@ func initNewModal(repos []daemon.RepoSuggestion, presets []string, defaultPreset
 
 	st := newModalState{
 		repos:         repos,
-		repoIdx:       0,
 		extraSelected: make(map[string]bool),
 		extraCursor:   0,
 		presets:       presets,
 		presetIdx:     presetIdx,
 		focus:         2, // focus Name immediately if we already have a single repo suggestion
-		repoInput:     ri,
+		repoBox:       rb,
 		nameInput:     ni,
 		tagInput:      ti,
 		revInput:      rvi,
 	}
 	if len(repos) > 0 {
-		st.repoInput.SetValue(repos[0].Path)
 		if repos[0].DefaultTag != "" {
 			st.tagInput.SetValue(repos[0].DefaultTag)
 		}
@@ -112,24 +105,20 @@ func initNewModal(repos []daemon.RepoSuggestion, presets []string, defaultPreset
 		}
 		if len(repos) > 1 {
 			st.focus = 0
-			st.repoInput.Focus()
+			st.repoBox.Focus()
 		} else {
 			st.focus = 2
 			st.nameInput.Focus()
 		}
 	} else {
 		st.focus = 0
-		st.repoInput.Focus()
+		st.repoBox.Focus()
 	}
 	return st
 }
 
 func (s *newModalState) primaryPathClean() string {
-	v := strings.TrimSpace(s.repoInput.Value())
-	if v == "" {
-		return ""
-	}
-	return filepath.Clean(config.ExpandHome(v))
+	return s.repoBox.CleanPath()
 }
 
 func (s *newModalState) extraCandidates() []daemon.RepoSuggestion {
@@ -156,13 +145,13 @@ func (s *newModalState) selectedExtraRepos() []string {
 }
 
 func (s *newModalState) applyFocus() {
-	s.repoInput.Blur()
+	s.repoBox.Blur()
 	s.nameInput.Blur()
 	s.tagInput.Blur()
 	s.revInput.Blur()
 	switch s.focus {
 	case 0:
-		s.repoInput.Focus()
+		s.repoBox.Focus()
 	case 2:
 		s.nameInput.Focus()
 	case 3:
@@ -190,16 +179,15 @@ func (s *newModalState) stepFocus(delta int) {
 	s.applyFocus()
 }
 
-func (s *newModalState) cycleRepo(delta int) {
-	if len(s.repos) == 0 {
-		return
+func (s *newModalState) applyRepoSelection(r *daemon.RepoSuggestion) {
+	if primary := s.primaryPathClean(); primary != "" {
+		delete(s.extraSelected, primary)
+		if cands := s.extraCandidates(); s.extraCursor >= len(cands) && len(cands) > 0 {
+			s.extraCursor = len(cands) - 1
+		}
 	}
-	s.repoIdx = (s.repoIdx + delta + len(s.repos)) % len(s.repos)
-	r := s.repos[s.repoIdx]
-	s.repoInput.SetValue(r.Path)
-	delete(s.extraSelected, filepath.Clean(config.ExpandHome(r.Path)))
-	if cands := s.extraCandidates(); s.extraCursor >= len(cands) && len(cands) > 0 {
-		s.extraCursor = len(cands) - 1
+	if r == nil {
+		return
 	}
 	if r.DefaultTag != "" && strings.TrimSpace(s.tagInput.Value()) == "" {
 		s.tagInput.SetValue(r.DefaultTag)
@@ -222,6 +210,27 @@ func (s *newModalState) cyclePreset(delta int) {
 }
 
 func (s *newModalState) update(msg tea.KeyMsg) (submit bool, cancel bool, cmd tea.Cmd) {
+	if s.focus == 0 {
+		act, picked, c := s.repoBox.update(msg)
+		s.applyRepoSelection(picked)
+		switch act {
+		case comboboxCancel:
+			return false, true, nil
+		case comboboxMovePrev:
+			s.stepFocus(-1)
+			return false, false, nil
+		case comboboxMoveNext:
+			s.stepFocus(1)
+			return false, false, nil
+		case comboboxSubmit:
+			if strings.TrimSpace(s.repoBox.Value()) != "" {
+				return true, false, nil
+			}
+			return false, false, nil
+		}
+		return false, false, c
+	}
+
 	switch msg.String() {
 	case "esc":
 		return false, true, nil
@@ -233,11 +242,6 @@ func (s *newModalState) update(msg tea.KeyMsg) (submit bool, cancel bool, cmd te
 		return false, false, nil
 	case "left":
 		switch s.focus {
-		case 0:
-			if len(s.repos) > 1 {
-				s.cycleRepo(-1)
-				return false, false, nil
-			}
 		case 1:
 			if cands := s.extraCandidates(); len(cands) > 0 {
 				s.extraCursor = (s.extraCursor - 1 + len(cands)) % len(cands)
@@ -249,11 +253,6 @@ func (s *newModalState) update(msg tea.KeyMsg) (submit bool, cancel bool, cmd te
 		}
 	case "right":
 		switch s.focus {
-		case 0:
-			if len(s.repos) > 1 {
-				s.cycleRepo(1)
-				return false, false, nil
-			}
 		case 1:
 			if cands := s.extraCandidates(); len(cands) > 0 {
 				s.extraCursor = (s.extraCursor + 1) % len(cands)
@@ -277,7 +276,7 @@ func (s *newModalState) update(msg tea.KeyMsg) (submit bool, cancel bool, cmd te
 			return false, false, nil
 		}
 	case "enter":
-		if strings.TrimSpace(s.repoInput.Value()) != "" {
+		if strings.TrimSpace(s.repoBox.Value()) != "" {
 			return true, false, nil
 		}
 		s.focus = 0
@@ -286,8 +285,6 @@ func (s *newModalState) update(msg tea.KeyMsg) (submit bool, cancel bool, cmd te
 	}
 
 	switch s.focus {
-	case 0:
-		s.repoInput, cmd = s.repoInput.Update(msg)
 	case 2:
 		s.nameInput, cmd = s.nameInput.Update(msg)
 	case 3:
@@ -303,12 +300,12 @@ func (s newModalState) view() string {
 	b.WriteString(styleModalTitle.Render("New Root Worktree"))
 	b.WriteString("\n\n")
 
-	repoHint := ""
-	if len(s.repos) > 1 {
-		repoHint = styleMuted.Render(fmt.Sprintf("  (←/→ cycle %d repos)", len(s.repos)))
+	repoHint := styleMuted.Render("  (type to filter · Tab complete · ↑/↓ pick)")
+	if s.focus != 0 {
+		repoHint = ""
 	}
 	b.WriteString(fieldLabel("Primary Repository", s.focus == 0) + repoHint + "\n")
-	b.WriteString("  " + s.repoInput.View() + "\n\n")
+	b.WriteString(s.repoBox.view(s.focus == 0) + "\n\n")
 
 	if cands := s.extraCandidates(); len(cands) > 0 {
 		selCount := len(s.selectedExtraRepos())
@@ -332,7 +329,7 @@ func (s newModalState) view() string {
 	b.WriteString(fieldLabel("Base Revision", s.focus == 5) + "\n")
 	b.WriteString("  " + s.revInput.View() + "\n\n")
 
-	b.WriteString(styleMuted.Render("Tab/↑↓ switch field  ·  Enter create  ·  Esc cancel"))
+	b.WriteString(styleMuted.Render("Tab complete/next  ·  ↑/↓ pick/field  ·  Enter confirm/create  ·  Esc cancel"))
 	return styleModal.Render(b.String())
 }
 
@@ -392,11 +389,9 @@ type projectsAction struct {
 type projectsModalState struct {
 	node         daemon.NodeView
 	attached     []store.AttachedWorktree
-	candidates   []daemon.RepoSuggestion
-	candIdx      int
 	focus        int // 0=attached list, 1=attach input
 	attachedIdx  int
-	repoInput    textinput.Model
+	repoBox      repoCombobox
 	inlineNotice string
 }
 
@@ -422,26 +417,17 @@ func initProjectsModal(nv daemon.NodeView, allRepos []daemon.RepoSuggestion) pro
 		cands = append(cands, r)
 	}
 
-	ri := textinput.New()
-	ri.Placeholder = "/path/to/git/repo to attach"
-	ri.CharLimit = 256
-	ri.Width = 50
-	styleTextInput(&ri)
+	rb := newRepoCombobox(cands, "/path/to/git/repo to attach", 50, true)
 
 	focus := 1
 	if len(attached) > 1 {
 		focus = 0
 	}
 	st := projectsModalState{
-		node:       nv,
-		attached:   attached,
-		candidates: cands,
-		candIdx:    0,
-		focus:      focus,
-		repoInput:  ri,
-	}
-	if len(cands) > 0 {
-		st.repoInput.SetValue(cands[0].Path)
+		node:     nv,
+		attached: attached,
+		focus:    focus,
+		repoBox:  rb,
 	}
 	st.applyFocus()
 	return st
@@ -449,94 +435,81 @@ func initProjectsModal(nv daemon.NodeView, allRepos []daemon.RepoSuggestion) pro
 
 func (s *projectsModalState) applyFocus() {
 	if s.focus == 1 {
-		s.repoInput.Focus()
+		s.repoBox.Focus()
 	} else {
-		s.repoInput.Blur()
+		s.repoBox.Blur()
 	}
 }
 
 func (s *projectsModalState) update(msg tea.KeyMsg) (projectsAction, tea.Cmd) {
+	if s.focus == 1 {
+		act, _, cmd := s.repoBox.update(msg)
+		switch act {
+		case comboboxCancel:
+			return projectsAction{kind: projectsActionClose}, nil
+		case comboboxMovePrev, comboboxMoveNext:
+			s.focus = 0
+			s.inlineNotice = ""
+			s.applyFocus()
+			return projectsAction{kind: projectsActionNone}, nil
+		case comboboxSubmit:
+			rp := strings.TrimSpace(s.repoBox.Value())
+			if rp == "" {
+				s.inlineNotice = "Enter a local git repository path to attach."
+				return projectsAction{kind: projectsActionNone}, nil
+			}
+			return projectsAction{
+				kind:     projectsActionAttach,
+				repoPath: rp,
+			}, nil
+		}
+		return projectsAction{kind: projectsActionNone}, cmd
+	}
+
 	key := msg.String()
 	switch key {
-	case "esc":
+	case "esc", "q":
 		return projectsAction{kind: projectsActionClose}, nil
 	case "tab", "shift+tab":
-		s.focus = (s.focus + 1) % 2
+		s.focus = 1
 		s.inlineNotice = ""
 		s.applyFocus()
 		return projectsAction{kind: projectsActionNone}, nil
-	}
-
-	if s.focus == 0 {
-		switch key {
-		case "q":
-			return projectsAction{kind: projectsActionClose}, nil
-		case "up", "k":
-			if s.attachedIdx > 0 {
-				s.attachedIdx--
-			}
-			return projectsAction{kind: projectsActionNone}, nil
-		case "down", "j":
-			if s.attachedIdx < len(s.attached)-1 {
-				s.attachedIdx++
-			}
-			return projectsAction{kind: projectsActionNone}, nil
-		case "enter":
-			if s.attachedIdx >= 0 && s.attachedIdx < len(s.attached) {
-				target := s.attached[s.attachedIdx]
-				return projectsAction{
-					kind:        projectsActionOpenPane,
-					worktreeRef: target.WorktreeRef,
-					repoName:    target.RepoName,
-				}, nil
-			}
-			return projectsAction{kind: projectsActionNone}, nil
-		case "d", "x", "backspace", "delete":
-			if len(s.attached) <= 1 {
-				s.inlineNotice = "Cannot detach the only repository on this worktree."
-				return projectsAction{kind: projectsActionNone}, nil
-			}
-			if s.attachedIdx >= 0 && s.attachedIdx < len(s.attached) {
-				target := s.attached[s.attachedIdx]
-				return projectsAction{
-					kind:        projectsActionDetach,
-					worktreeRef: target.WorktreeRef,
-					repoName:    target.RepoName,
-				}, nil
-			}
+	case "up", "k":
+		if s.attachedIdx > 0 {
+			s.attachedIdx--
 		}
 		return projectsAction{kind: projectsActionNone}, nil
-	}
-
-	// focus == 1: Attach Repository input
-	switch key {
-	case "left":
-		if len(s.candidates) > 1 {
-			s.candIdx = (s.candIdx - 1 + len(s.candidates)) % len(s.candidates)
-			s.repoInput.SetValue(s.candidates[s.candIdx].Path)
-			return projectsAction{kind: projectsActionNone}, nil
+	case "down", "j":
+		if s.attachedIdx < len(s.attached)-1 {
+			s.attachedIdx++
 		}
-	case "right":
-		if len(s.candidates) > 1 {
-			s.candIdx = (s.candIdx + 1) % len(s.candidates)
-			s.repoInput.SetValue(s.candidates[s.candIdx].Path)
-			return projectsAction{kind: projectsActionNone}, nil
-		}
+		return projectsAction{kind: projectsActionNone}, nil
 	case "enter":
-		rp := strings.TrimSpace(s.repoInput.Value())
-		if rp == "" {
-			s.inlineNotice = "Enter a local git repository path to attach."
+		if s.attachedIdx >= 0 && s.attachedIdx < len(s.attached) {
+			target := s.attached[s.attachedIdx]
+			return projectsAction{
+				kind:        projectsActionOpenPane,
+				worktreeRef: target.WorktreeRef,
+				repoName:    target.RepoName,
+			}, nil
+		}
+		return projectsAction{kind: projectsActionNone}, nil
+	case "d", "x", "backspace", "delete":
+		if len(s.attached) <= 1 {
+			s.inlineNotice = "Cannot detach the only repository on this worktree."
 			return projectsAction{kind: projectsActionNone}, nil
 		}
-		return projectsAction{
-			kind:     projectsActionAttach,
-			repoPath: rp,
-		}, nil
+		if s.attachedIdx >= 0 && s.attachedIdx < len(s.attached) {
+			target := s.attached[s.attachedIdx]
+			return projectsAction{
+				kind:        projectsActionDetach,
+				worktreeRef: target.WorktreeRef,
+				repoName:    target.RepoName,
+			}, nil
+		}
 	}
-
-	var cmd tea.Cmd
-	s.repoInput, cmd = s.repoInput.Update(msg)
-	return projectsAction{kind: projectsActionNone}, cmd
+	return projectsAction{kind: projectsActionNone}, nil
 }
 
 func (s projectsModalState) view() string {
@@ -571,20 +544,18 @@ func (s projectsModalState) view() string {
 	}
 	b.WriteString("\n")
 
-	candHint := ""
-	if len(s.candidates) > 1 {
-		candHint = styleMuted.Render(fmt.Sprintf("  (←/→ cycle %d repos)", len(s.candidates)))
-	} else if len(s.candidates) == 0 {
-		candHint = styleMuted.Render("  (type any local git repo path)")
+	candHint := styleMuted.Render("  (type to filter · Tab complete · ↑/↓ pick)")
+	if s.focus != 1 {
+		candHint = ""
 	}
 	b.WriteString(fieldLabel("Attach Repository", s.focus == 1) + candHint + "\n")
-	b.WriteString("  " + s.repoInput.View() + "\n")
+	b.WriteString(s.repoBox.view(s.focus == 1) + "\n")
 
 	if s.inlineNotice != "" {
 		b.WriteString("\n" + styleWarn.Render("  "+s.inlineNotice) + "\n")
 	}
 	b.WriteString("\n")
-	b.WriteString(styleMuted.Render("Tab switch section  ·  Enter open pane / attach  ·  d detach  ·  Esc close"))
+	b.WriteString(styleMuted.Render("Tab complete/switch  ·  ↑/↓ pick/section  ·  Enter open/attach  ·  d detach  ·  Esc close"))
 	return styleModal.Render(b.String())
 }
 

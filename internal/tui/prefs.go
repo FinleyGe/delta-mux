@@ -5,12 +5,42 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/FinleyGe/delta-mux/internal/config"
 	"github.com/FinleyGe/delta-mux/internal/store"
 )
 
+const maxRecentRepos = 10
+
 type tuiPrefs struct {
-	GroupMode string `json:"group_mode,omitempty"`
+	GroupMode       string   `json:"group_mode,omitempty"`
+	RecentRepoPaths []string `json:"recent_repo_paths,omitempty"`
+}
+
+func (p *tuiPrefs) recordRecentRepo(repoPath string) {
+	cleaned := strings.TrimSpace(repoPath)
+	if cleaned == "" {
+		return
+	}
+	cleaned = filepath.Clean(config.ExpandHome(cleaned))
+	out := make([]string, 0, maxRecentRepos)
+	out = append(out, cleaned)
+	for _, existing := range p.RecentRepoPaths {
+		ec := strings.TrimSpace(existing)
+		if ec == "" {
+			continue
+		}
+		ec = filepath.Clean(config.ExpandHome(ec))
+		if ec == cleaned {
+			continue
+		}
+		out = append(out, ec)
+		if len(out) >= maxRecentRepos {
+			break
+		}
+	}
+	p.RecentRepoPaths = out
 }
 
 func loadTUIPrefs(dataDir string) tuiPrefs {

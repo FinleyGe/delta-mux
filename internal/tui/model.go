@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -35,6 +36,7 @@ type Options struct {
 type Model struct {
 	client         *daemon.IPCClient
 	dataDir        string
+	prefs          tuiPrefs
 	closeOnSelect  bool
 	initialNodeID  string
 	initialTabID   string
@@ -87,11 +89,12 @@ type stateLoadedMsg struct {
 }
 
 type actionDoneMsg struct {
-	toast         string
-	err           error
-	refresh       bool
-	selectID      string
-	closeOnDone   bool
+	toast           string
+	err             error
+	refresh         bool
+	selectID        string
+	closeOnDone     bool
+	createdRepoPath string
 }
 
 type diffLoadedMsg struct {
@@ -149,16 +152,16 @@ func New(opts Options) Model {
 	ri.Width = 42
 	styleTextInput(&ri)
 
+	prefs := loadTUIPrefs(opts.DataDir)
 	groupMode := GroupByTag
-	if opts.DataDir != "" {
-		if gm, ok := ParseGroupMode(loadTUIPrefs(opts.DataDir).GroupMode); ok {
-			groupMode = gm
-		}
+	if gm, ok := ParseGroupMode(prefs.GroupMode); ok {
+		groupMode = gm
 	}
 
 	return Model{
 		client:         opts.Client,
 		dataDir:        opts.DataDir,
+		prefs:          prefs,
 		closeOnSelect:  opts.CloseOnSelect,
 		initialNodeID:  strings.TrimSpace(opts.CurrentNodeID),
 		initialTabID:   strings.TrimSpace(opts.CurrentTabID),
@@ -254,16 +257,40 @@ func (m Model) resolveInitialNodeID() string {
 			}
 		}
 	}
-	if m.initialTabID != "" {
+	// Zellij tab IDs are small session-scoped integers reused across sessions, so
+	// closed/archived nodes may retain stale TabIDs. Prefer live TabOpen nodes and
+	// TabName matches before falling back to bare TabID.
+	if m.initialTabID != "" && m.initialTabName != "" {
 		for _, nv := range m.state.Nodes {
-			if nv.Node.TabID != "" && nv.Node.TabID == m.initialTabID {
+			if nv.TabOpen && nv.Node.TabID == m.initialTabID && nv.Node.TabName == m.initialTabName {
 				return nv.Node.ID
 			}
 		}
 	}
 	if m.initialTabName != "" {
 		for _, nv := range m.state.Nodes {
-			if nv.Node.TabName != "" && nv.Node.TabName == m.initialTabName {
+			if nv.TabOpen && nv.Node.TabName == m.initialTabName {
+				return nv.Node.ID
+			}
+		}
+	}
+	if m.initialTabID != "" {
+		for _, nv := range m.state.Nodes {
+			if nv.TabOpen && nv.Node.TabID == m.initialTabID {
+				return nv.Node.ID
+			}
+		}
+	}
+	if m.initialTabName != "" {
+		for _, nv := range m.state.Nodes {
+			if !nv.Node.Archived && nv.Node.TabName == m.initialTabName {
+				return nv.Node.ID
+			}
+		}
+	}
+	if m.initialTabID != "" {
+		for _, nv := range m.state.Nodes {
+			if !nv.Node.Archived && nv.Node.TabID == m.initialTabID {
 				return nv.Node.ID
 			}
 		}
@@ -419,6 +446,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, tea.Batch(cmds...)
 		}
+		if msg.createdRepoPath != "" {
+			m.prefs.recordRecentRepo(msg.createdRepoPath)
+			_ = saveTUIPrefs(m.dataDir, m.prefs)
+		}
 		if msg.closeOnDone && m.closeOnSelect {
 			return m, tea.Quit
 		}
@@ -573,7 +604,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if submit {
 			req := daemon.CreateWorktreeRequest{
-				RepoPath:   strings.TrimSpace(m.newModal.repoInput.Value()),
+				RepoPath:   strings.TrimSpace(m.newModal.repoBox.Value()),
 				ExtraRepos: m.newModal.selectedExtraRepos(),
 				Name:       strings.TrimSpace(m.newModal.nameInput.Value()),
 				Tag:        strings.TrimSpace(m.newModal.tagInput.Value()),
@@ -987,7 +1018,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(m.spinner.Tick, m.fetchSessionsCmd(nv, true, false))
 
 	case config.MatchKey(key, kb.New):
-		m.newModal = initNewModal(m.state.Repos, m.state.PresetOrder, m.state.DefaultPreset)
+		m.newModal = initNewModal(m.mergedRepoSuggestions(), m.state.PresetOrder, m.state.DefaultPreset)
 		m.modal = modalNew
 		return m, textinput.Blink
 
@@ -1104,7 +1135,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if nv.Node.Archived {
 			return m, m.setToast("Unarchive worktree before managing projects", true)
 		}
-		m.projectsModal = initProjectsModal(nv, m.state.Repos)
+		m.projectsModal = initProjectsModal(nv, m.mergedRepoSuggestions())
 		m.modal = modalProjects
 		return m, textinput.Blink
 
@@ -1151,7 +1182,8 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else {
 			m.groupMode = GroupByTag
 		}
-		_ = saveTUIPrefs(m.dataDir, tuiPrefs{GroupMode: m.groupMode.Key()})
+		m.prefs.GroupMode = m.groupMode.Key()
+		_ = saveTUIPrefs(m.dataDir, m.prefs)
 		m.rebuildRows("")
 		return m, m.setToast("Grouped by "+m.groupMode.Label(), false)
 
@@ -1192,6 +1224,72 @@ func (m Model) syncAndFetchStateCmd() tea.Cmd {
 	}
 }
 
+func (m Model) mergedRepoSuggestions() []daemon.RepoSuggestion {
+	knownByPath := make(map[string]daemon.RepoSuggestion, len(m.state.Repos))
+	for _, r := range m.state.Repos {
+		cleaned := filepath.Clean(config.ExpandHome(strings.TrimSpace(r.Path)))
+		if cleaned == "" {
+			continue
+		}
+		rCopy := r
+		rCopy.Path = cleaned
+		knownByPath[cleaned] = rCopy
+	}
+
+	recentPaths := append([]string(nil), m.prefs.RecentRepoPaths...)
+	if len(recentPaths) == 0 {
+		// Fallback for first run: promote the most recently created root node's repo.
+		var latest daemon.NodeView
+		var hasLatest bool
+		for _, nv := range m.state.Nodes {
+			if nv.Node.ParentID != "" || strings.TrimSpace(nv.Node.RepoPath) == "" {
+				continue
+			}
+			if !hasLatest || nv.Node.CreatedAt.After(latest.Node.CreatedAt) {
+				latest = nv
+				hasLatest = true
+			}
+		}
+		if hasLatest {
+			recentPaths = append(recentPaths, latest.Node.RepoPath)
+		}
+	}
+
+	seen := make(map[string]bool, len(recentPaths)+len(m.state.Repos))
+	out := make([]daemon.RepoSuggestion, 0, len(recentPaths)+len(m.state.Repos))
+
+	for _, rp := range recentPaths {
+		cleaned := filepath.Clean(config.ExpandHome(strings.TrimSpace(rp)))
+		if cleaned == "" || seen[cleaned] {
+			continue
+		}
+		if r, ok := knownByPath[cleaned]; ok {
+			seen[cleaned] = true
+			out = append(out, r)
+			continue
+		}
+		if fi, err := os.Stat(cleaned); err == nil && fi.IsDir() {
+			seen[cleaned] = true
+			out = append(out, daemon.RepoSuggestion{
+				Name: filepath.Base(cleaned),
+				Path: cleaned,
+			})
+		}
+	}
+
+	for _, r := range m.state.Repos {
+		cleaned := filepath.Clean(config.ExpandHome(strings.TrimSpace(r.Path)))
+		if cleaned == "" || seen[cleaned] {
+			continue
+		}
+		seen[cleaned] = true
+		rCopy := r
+		rCopy.Path = cleaned
+		out = append(out, rCopy)
+	}
+	return out
+}
+
 func (m Model) createWorktreeCmd(req daemon.CreateWorktreeRequest) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
@@ -1206,10 +1304,11 @@ func (m Model) createWorktreeCmd(req daemon.CreateWorktreeRequest) tea.Cmd {
 			toast += " (" + resp.Notice + ")"
 		}
 		return actionDoneMsg{
-			toast:       toast,
-			refresh:     true,
-			selectID:    resp.Node.Node.ID,
-			closeOnDone: resp.TabOpened,
+			toast:           toast,
+			refresh:         true,
+			selectID:        resp.Node.Node.ID,
+			closeOnDone:     resp.TabOpened,
+			createdRepoPath: resp.Node.Node.RepoPath,
 		}
 	}
 }

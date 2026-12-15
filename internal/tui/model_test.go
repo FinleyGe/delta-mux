@@ -461,8 +461,8 @@ func TestMultiProjectUIAndModals(t *testing.T) {
 
 	// 1. Multi-repo selection in New Root Worktree modal.
 	nm := initNewModal(repos, []string{"agy", "claude", "shell"}, "agy")
-	// Move from Primary Repository (0) to Extra Projects (1), toggle first extra (delta-mux) with Space.
-	nm.update(tea.KeyMsg{Type: tea.KeyTab})
+	// Move from Primary Repository (0) to Extra Projects (1) with Down, toggle first extra (delta-mux) with Space.
+	nm.update(tea.KeyMsg{Type: tea.KeyDown})
 	if nm.focus != 1 {
 		t.Fatalf("expected focus=1 (Extra Projects), got %d", nm.focus)
 	}
@@ -471,9 +471,11 @@ func TestMultiProjectUIAndModals(t *testing.T) {
 	if len(extras) != 1 || extras[0] != "/Volumes/Code/delta-mux" {
 		t.Fatalf("expected delta-mux selected as extra repo, got %+v", extras)
 	}
-	// Cycling primary repo onto delta-mux must auto-remove it from selectedExtraRepos.
+	// Selecting delta-mux as primary repo via Tab dropdown + Down + Enter must auto-remove it from selectedExtraRepos.
 	nm.update(tea.KeyMsg{Type: tea.KeyShiftTab})
-	nm.update(tea.KeyMsg{Type: tea.KeyRight})
+	nm.update(tea.KeyMsg{Type: tea.KeyTab})
+	nm.update(tea.KeyMsg{Type: tea.KeyDown})
+	nm.update(tea.KeyMsg{Type: tea.KeyEnter})
 	if got := nm.selectedExtraRepos(); len(got) != 0 {
 		t.Fatalf("expected primary repo removed from extras, got %+v", got)
 	}
