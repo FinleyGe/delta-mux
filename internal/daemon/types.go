@@ -8,7 +8,7 @@ import (
 
 // DaemonAPIVersion is bumped whenever daemon IPC routes or schemas change incompatibly.
 // Clients automatically replace stale daemons running an older API version.
-const DaemonAPIVersion = 19
+const DaemonAPIVersion = 20
 
 // HealthResponse is returned by GET /health.
 type HealthResponse struct {
@@ -205,6 +205,20 @@ type RecordSessionRequest struct {
 	Title    string `json:"title,omitempty"`
 	MountDir string `json:"mount_dir,omitempty"`
 	Source   string `json:"source,omitempty"`
+}
+
+// HideSessionsRequest configures DELETE /api/worktrees/{id}/sessions.
+// When All is true, all currently visible sessions for the worktree are logically hidden.
+type HideSessionsRequest struct {
+	ID    string `json:"id,omitempty"`
+	Agent string `json:"agent,omitempty"`
+	All   bool   `json:"all,omitempty"`
+}
+
+// HideSessionsResponse is returned by DELETE /api/worktrees/{id}/sessions.
+type HideSessionsResponse struct {
+	Hidden   int                  `json:"hidden"`
+	Sessions []store.AgentSession `json:"sessions"`
 }
 
 // AdoptRequest configures POST /api/adopt.

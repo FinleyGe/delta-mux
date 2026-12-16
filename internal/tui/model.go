@@ -62,12 +62,11 @@ type Model struct {
 	modal         activeModal
 	newModal      newModalState
 	forkModal     forkModalState
+	editModal     editModalState
 	projectsModal projectsModalState
 	resumeModal   resumeModalState
 	settingsModal settingsModalState
-	tagInput      textinput.Model
-	renameInput   textinput.Model
-	targetNode  daemon.NodeView
+	targetNode    daemon.NodeView
 	diffResp    daemon.DiffResponse
 	diffVP      viewport.Model
 	mergeResult daemon.MergeResponse
@@ -120,6 +119,12 @@ type sessionsLoadedMsg struct {
 	err               error
 }
 
+type sessionsHiddenMsg struct {
+	resp daemon.HideSessionsResponse
+	all  bool
+	err  error
+}
+
 type clearToastMsg struct {
 	seq int
 }
@@ -140,18 +145,6 @@ func New(opts Options) Model {
 	fi.Width = 32
 	styleTextInput(&fi)
 
-	ti := textinput.New()
-	ti.Placeholder = "Tag / Group (empty = Untagged)"
-	ti.CharLimit = 48
-	ti.Width = 42
-	styleTextInput(&ti)
-
-	ri := textinput.New()
-	ri.Placeholder = "New worktree title"
-	ri.CharLimit = 120
-	ri.Width = 42
-	styleTextInput(&ri)
-
 	prefs := loadTUIPrefs(opts.DataDir)
 	groupMode := GroupByTag
 	if gm, ok := ParseGroupMode(prefs.GroupMode); ok {
@@ -166,15 +159,13 @@ func New(opts Options) Model {
 		initialNodeID:  strings.TrimSpace(opts.CurrentNodeID),
 		initialTabID:   strings.TrimSpace(opts.CurrentTabID),
 		initialTabName: strings.TrimSpace(opts.CurrentTabName),
-		groupMode:     groupMode,
-		collapsed:     make(map[string]bool),
-		expandedNodes: make(map[string]bool),
-		filterInput:   fi,
-		tagInput:      ti,
-		renameInput:   ri,
-		spinner:       sp,
-		busy:          true,
-		busyLabel:     "Loading worktrees...",
+		groupMode:      groupMode,
+		collapsed:      make(map[string]bool),
+		expandedNodes:  make(map[string]bool),
+		filterInput:    fi,
+		spinner:        sp,
+		busy:           true,
+		busyLabel:      "Loading worktrees...",
 	}
 }
 
@@ -542,6 +533,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.modal = modalResume
 		return m, nil
 
+	case sessionsHiddenMsg:
+		m.busy = false
+		m.busyLabel = ""
+		if msg.err != nil {
+			return m, m.setToast("Hide session failed: "+msg.err.Error(), true)
+		}
+		m.resumeModal.setSessions(msg.resp.Sessions)
+		toast := "Hidden session"
+		if msg.all {
+			toast = fmt.Sprintf("Hidden %d session(s)", msg.resp.Hidden)
+		}
+		return m, tea.Batch(m.setToast(toast, false), m.fetchStateCmd())
+
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
@@ -623,12 +627,36 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, cmd
 
+	case modalEdit:
+		action, cmd := m.editModal.update(msg)
+		switch action.kind {
+		case editActionClose:
+			m.modal = modalNone
+			return m, nil
+		case editActionOpenProjects:
+			m.projectsModal = initProjectsModal(m.editModal.node, m.mergedRepoSuggestions())
+			m.modal = modalProjects
+			return m, textinput.Blink
+		case editActionSave:
+			if !action.renameChanged && !action.tagChanged && !action.presetChanged {
+				m.modal = modalNone
+				return m, nil
+			}
+			nodeID := m.editModal.node.Node.ID
+			m.modal = modalNone
+			m.busy = true
+			m.busyLabel = "Saving worktree..."
+			return m, tea.Batch(m.spinner.Tick, m.saveWorktreeEditCmd(nodeID, action))
+		}
+		return m, cmd
+
 	case modalProjects:
 		action, cmd := m.projectsModal.update(msg)
 		switch action.kind {
 		case projectsActionClose:
-			m.modal = modalNone
-			return m, nil
+			m.editModal.applyFocus()
+			m.modal = modalEdit
+			return m, textinput.Blink
 		case projectsActionAttach:
 			nodeID := m.projectsModal.node.Node.ID
 			m.modal = modalNone
@@ -679,6 +707,21 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				NewSession:        true,
 				OpenPaneIfTabOpen: openPane,
 			}, true))
+		case resumeActionHide:
+			nodeID := m.resumeModal.node.Node.ID
+			m.busy = true
+			m.busyLabel = "Hiding session..."
+			return m, tea.Batch(m.spinner.Tick, m.hideSessionsCmd(nodeID, daemon.HideSessionsRequest{
+				ID:    action.sessionID,
+				Agent: action.agent,
+			}, false))
+		case resumeActionClearAll:
+			nodeID := m.resumeModal.node.Node.ID
+			m.busy = true
+			m.busyLabel = "Hiding all sessions..."
+			return m, tea.Batch(m.spinner.Tick, m.hideSessionsCmd(nodeID, daemon.HideSessionsRequest{
+				All: true,
+			}, true))
 		}
 		return m, nil
 
@@ -707,46 +750,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(m.spinner.Tick, m.forkWorktreeCmd(parentID, req))
 		}
 		return m, cmd
-
-	case modalTag:
-		switch msg.String() {
-		case "esc":
-			m.modal = modalNone
-			return m, nil
-		case "enter":
-			id := m.targetNode.Node.ID
-			tag := strings.TrimSpace(m.tagInput.Value())
-			m.modal = modalNone
-			m.busy = true
-			m.busyLabel = "Updating tag..."
-			return m, tea.Batch(m.spinner.Tick, m.updateTagCmd(id, tag))
-		default:
-			var cmd tea.Cmd
-			m.tagInput, cmd = m.tagInput.Update(msg)
-			return m, cmd
-		}
-
-	case modalRename:
-		switch msg.String() {
-		case "esc":
-			m.modal = modalNone
-			return m, nil
-		case "enter":
-			id := m.targetNode.Node.ID
-			name := strings.TrimSpace(m.renameInput.Value())
-			m.modal = modalNone
-			m.busy = true
-			if name == "" {
-				m.busyLabel = "Restoring auto title..."
-				return m, tea.Batch(m.spinner.Tick, m.renameNodeCmd(id, "", true))
-			}
-			m.busyLabel = "Renaming worktree..."
-			return m, tea.Batch(m.spinner.Tick, m.renameNodeCmd(id, name, false))
-		default:
-			var cmd tea.Cmd
-			m.renameInput, cmd = m.renameInput.Update(msg)
-			return m, cmd
-		}
 
 	case modalUnmountConfirm:
 		switch msg.String() {
@@ -984,7 +987,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if r.View.Node.Archived {
-			return m, m.setToast(fmt.Sprintf("Worktree is archived — press %q to unarchive first", config.PrimaryKey(kb.Unarchive)), true)
+			return m, m.setToast(fmt.Sprintf("Worktree is archived — press %q to unarchive first", config.PrimaryKey(kb.Archive)), true)
 		}
 		// If tab is already open or worktree is not yet mounted, focus/mount directly.
 		if r.View.TabOpen || !r.View.Mounted {
@@ -1080,70 +1083,24 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case config.MatchKey(key, kb.Archive):
 		nv, ok := m.selectedNode()
 		if !ok {
-			return m, m.setToast("Select a worktree to archive", true)
-		}
-		if nv.Node.Archived {
-			return m, m.setToast(fmt.Sprintf("Already archived (press %q to unarchive)", config.PrimaryKey(kb.Unarchive)), false)
-		}
-		m.targetNode = nv
-		m.modal = modalArchiveConfirm
-		return m, nil
-
-	case config.MatchKey(key, kb.Unarchive):
-		nv, ok := m.selectedNode()
-		if !ok {
-			return m, nil
+			return m, m.setToast("Select a worktree to archive or unarchive", true)
 		}
 		if nv.Node.Archived {
 			m.busy = true
 			m.busyLabel = fmt.Sprintf("Unarchiving %q...", nv.Node.Name)
 			return m, tea.Batch(m.spinner.Tick, m.unarchiveWorktreeCmd(nv.Node.ID))
 		}
-		if nv.Mounted || nv.TabOpen {
-			m.targetNode = nv
-			m.modal = modalUnmountConfirm
-			return m, nil
-		}
-		return m, m.setToast("Worktree is already unmounted", false)
+		m.targetNode = nv
+		m.modal = modalArchiveConfirm
+		return m, nil
 
-	case config.MatchKey(key, kb.Preset):
+	case config.MatchKey(key, kb.Edit):
 		nv, ok := m.selectedNode()
 		if !ok {
-			return m, m.setToast("Select a worktree to switch preset", true)
+			return m, m.setToast("Select a worktree to edit", true)
 		}
-		if nv.Node.Archived {
-			return m, m.setToast("Unarchive worktree before changing preset", true)
-		}
-		presets := m.state.PresetOrder
-		if len(presets) == 0 {
-			presets = []string{"agy", "claude", "shell"}
-		}
-		cur := nv.Node.Preset
-		if cur == "" {
-			cur = m.state.DefaultPreset
-		}
-		nextIdx := 0
-		for i, p := range presets {
-			if p == cur {
-				nextIdx = (i + 1) % len(presets)
-				break
-			}
-		}
-		nextPreset := presets[nextIdx]
-		m.busy = true
-		m.busyLabel = fmt.Sprintf("Setting preset %q...", nextPreset)
-		return m, tea.Batch(m.spinner.Tick, m.updatePresetCmd(nv.Node.ID, nextPreset))
-
-	case config.MatchKey(key, kb.Projects):
-		nv, ok := m.selectedNode()
-		if !ok {
-			return m, m.setToast("Select a worktree to manage projects", true)
-		}
-		if nv.Node.Archived {
-			return m, m.setToast("Unarchive worktree before managing projects", true)
-		}
-		m.projectsModal = initProjectsModal(nv, m.mergedRepoSuggestions())
-		m.modal = modalProjects
+		m.editModal = initEditModal(nv, m.state.PresetOrder, m.state.DefaultPreset)
+		m.modal = modalEdit
 		return m, textinput.Blink
 
 	case config.MatchKey(key, kb.Settings):
@@ -1159,29 +1116,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.busy = true
 		m.busyLabel = "Opening in Delta..."
 		return m, tea.Batch(m.spinner.Tick, m.openInDeltaCmd(nv.Node.ID))
-
-	case config.MatchKey(key, kb.Tag):
-		nv, ok := m.selectedNode()
-		if !ok {
-			return m, nil
-		}
-		m.targetNode = nv
-		m.tagInput.SetValue(nv.Node.Tag)
-		m.tagInput.Focus()
-		m.modal = modalTag
-		return m, textinput.Blink
-
-	case config.MatchKey(key, kb.Rename):
-		nv, ok := m.selectedNode()
-		if !ok {
-			return m, nil
-		}
-		m.targetNode = nv
-		m.renameInput.SetValue(nv.Node.Name)
-		m.renameInput.CursorEnd()
-		m.renameInput.Focus()
-		m.modal = modalRename
-		return m, textinput.Blink
 
 	case config.MatchKey(key, kb.Group):
 		if m.groupMode == GroupByTag {
@@ -1511,47 +1445,76 @@ func (m Model) openInDeltaCmd(id string) tea.Cmd {
 	}
 }
 
-func (m Model) updateTagCmd(id, tag string) tea.Cmd {
+func (m Model) saveWorktreeEditCmd(id string, action editAction) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
-		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/tag", daemon.TagRequest{Tag: tag}, nil); err != nil {
-			return actionDoneMsg{err: err}
-		}
-		return actionDoneMsg{toast: "Updated tag", refresh: true, selectID: id}
-	}
-}
 
-func (m Model) renameNodeCmd(id, name string, auto bool) tea.Cmd {
-	c := m.client
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		var resp daemon.ActionNodeResponse
-		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/rename", daemon.RenameRequest{Name: name, Auto: auto}, &resp); err != nil {
-			return actionDoneMsg{err: err}
+		var updatedParts []string
+		var renameNotice string
+		var finalName string
+
+		if action.renameChanged {
+			var resp daemon.ActionNodeResponse
+			if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/rename", daemon.RenameRequest{
+				Name: action.newName,
+				Auto: action.autoName,
+			}, &resp); err != nil {
+				return actionDoneMsg{err: err}
+			}
+			finalName = resp.Node.Node.Name
+			renameNotice = resp.Notice
+			if action.autoName {
+				updatedParts = append(updatedParts, "auto title")
+			} else {
+				updatedParts = append(updatedParts, "name")
+			}
 		}
-		toast := fmt.Sprintf("Renamed to %q", resp.Node.Node.Name)
-		if auto {
-			toast = fmt.Sprintf("Auto title enabled (%q)", resp.Node.Node.Name)
+		if action.tagChanged {
+			if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/tag", daemon.TagRequest{Tag: action.newTag}, nil); err != nil {
+				return actionDoneMsg{err: err}
+			}
+			updatedParts = append(updatedParts, "tag")
 		}
-		if resp.Notice != "" {
-			toast = resp.Notice
+		if action.presetChanged {
+			if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/preset", daemon.PresetRequest{Preset: action.newPreset}, nil); err != nil {
+				return actionDoneMsg{err: err}
+			}
+			updatedParts = append(updatedParts, "preset")
+		}
+
+		toast := "Updated worktree"
+		switch {
+		case renameNotice != "":
+			toast = renameNotice
+		case len(updatedParts) == 1 && action.renameChanged:
+			if action.autoName {
+				toast = fmt.Sprintf("Auto title enabled (%q)", finalName)
+			} else {
+				toast = fmt.Sprintf("Renamed to %q", finalName)
+			}
+		case len(updatedParts) == 1 && action.tagChanged:
+			toast = "Updated tag"
+		case len(updatedParts) == 1 && action.presetChanged:
+			toast = fmt.Sprintf("Preset set to %q", action.newPreset)
+		case len(updatedParts) > 1:
+			toast = "Updated " + strings.Join(updatedParts, ", ")
 		}
 		return actionDoneMsg{toast: toast, refresh: true, selectID: id}
 	}
 }
 
-func (m Model) updatePresetCmd(id, preset string) tea.Cmd {
+func (m Model) hideSessionsCmd(id string, req daemon.HideSessionsRequest, all bool) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := c.PostJSON(ctx, "/api/worktrees/"+id+"/preset", daemon.PresetRequest{Preset: preset}, nil); err != nil {
-			return actionDoneMsg{err: err}
+		var resp daemon.HideSessionsResponse
+		if err := c.DeleteJSON(ctx, "/api/worktrees/"+id+"/sessions", req, &resp); err != nil {
+			return sessionsHiddenMsg{err: err, all: all}
 		}
-		return actionDoneMsg{toast: fmt.Sprintf("Preset set to %q", preset), refresh: true, selectID: id}
+		return sessionsHiddenMsg{resp: resp, all: all}
 	}
 }
 
@@ -1651,23 +1614,12 @@ func (m Model) View() string {
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.newModal.view())
 	case modalFork:
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.forkModal.view())
+	case modalEdit:
+		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.editModal.view())
 	case modalProjects:
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.projectsModal.view())
 	case modalResume:
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.resumeModal.view())
-	case modalTag:
-		body := styleModalTitle.Render("Edit Tag / Group") + "\n\n" +
-			styleMuted.Render("Worktree: "+m.targetNode.Node.Name) + "\n\n" +
-			m.tagInput.View() + "\n\n" +
-			styleMuted.Render("Enter save  ·  Esc cancel")
-		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, styleModal.Render(body))
-	case modalRename:
-		modeLabel := m.targetNode.Node.EffectiveNameSource()
-		body := styleModalTitle.Render("Rename Worktree") + "\n\n" +
-			styleMuted.Render(fmt.Sprintf("Current: %s  [%s]", m.targetNode.Node.Name, modeLabel)) + "\n\n" +
-			m.renameInput.View() + "\n\n" +
-			styleMuted.Render("Enter save (empty = auto)  ·  Esc cancel")
-		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, styleModal.Render(body))
 
 	case modalUnmountConfirm:
 		body := styleModalTitle.Render("Unmount Worktree") + "\n\n" +
@@ -1687,9 +1639,10 @@ func (m Model) View() string {
 			promptLine = fmt.Sprintf("Archive %q (%s) and %d child worktrees?", m.targetNode.Node.Name, m.targetNode.Node.RepoName, childCount)
 			extraNote = fmt.Sprintf("\n• Also closes tabs, unmounts, and archives %d active child worktrees", childCount)
 		}
+		kb := m.keybindings()
 		body := styleModalTitle.Render("Archive & Unmount Worktree") + "\n\n" +
 			promptLine + "\n\n" +
-			styleMuted.Render("• Closes its Zellij tab and unmounts local checkout\n• Archives its Delta thread (worktree history is NEVER deleted)"+extraNote+"\n• Press 'H' + 'u' anytime to restore") + "\n\n" +
+			styleMuted.Render(fmt.Sprintf("• Closes its Zellij tab and unmounts local checkout\n• Archives its Delta thread (worktree history is NEVER deleted)%s\n• Press '%s' + '%s' anytime to restore", extraNote, config.PrimaryKey(kb.ShowArchived), config.PrimaryKey(kb.Archive))) + "\n\n" +
 			styleKeyHint.Render("y / Enter") + styleKeyDesc.Render(" archive   ") +
 			styleKeyHint.Render("n / Esc") + styleKeyDesc.Render(" cancel")
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, styleModal.Render(body))
@@ -1975,9 +1928,9 @@ func (m Model) renderDetailPane(paneW, paneH int) string {
 	kb := m.keybindings()
 	wts := n.EffectiveWorktrees()
 	if len(wts) <= 1 {
-		writeKV("Repo", fmt.Sprintf("%s  (%s projects)", n.RepoName, config.PrimaryKey(kb.Projects)))
+		writeKV("Repo", fmt.Sprintf("%s  (%s edit)", n.RepoName, config.PrimaryKey(kb.Edit)))
 	} else {
-		writeKV("Projects", fmt.Sprintf("%d attached  (%s manage)", len(wts), config.PrimaryKey(kb.Projects)))
+		writeKV("Projects", fmt.Sprintf("%d attached  (%s edit)", len(wts), config.PrimaryKey(kb.Edit)))
 		branchByDir := make(map[string]string, len(nv.RepoGit))
 		for _, rg := range nv.RepoGit {
 			if rg.MountDir != "" && rg.Git.Branch != "" {
@@ -2011,7 +1964,7 @@ func (m Model) renderDetailPane(paneW, paneH int) string {
 	if presetName == "" {
 		presetName = "shell"
 	}
-	writeKV("Preset", fmt.Sprintf("%s  (%s switch · %s settings)", presetName, config.PrimaryKey(kb.Preset), config.PrimaryKey(kb.Settings)))
+	writeKV("Preset", fmt.Sprintf("%s  (%s edit · %s settings)", presetName, config.PrimaryKey(kb.Edit), config.PrimaryKey(kb.Settings)))
 	cmdDisplay := "(interactive login $SHELL)"
 	if pCfg, ok := m.state.Presets[presetName]; ok {
 		cmdStr := strings.TrimSpace(pCfg.Command)
@@ -2133,7 +2086,7 @@ func (m Model) renderFooter(w int) string {
 		{config.PrimaryKey(kb.Unmount), "unmount"},
 		{config.PrimaryKey(kb.New), "new"},
 		{config.PrimaryKey(kb.Fork), "fork"},
-		{config.PrimaryKey(kb.Projects), "repos"},
+		{config.PrimaryKey(kb.Edit), "edit"},
 		{config.PrimaryKey(kb.Diff), "diff"},
 		{config.PrimaryKey(kb.Merge), "merge"},
 		{config.PrimaryKey(kb.Archive), "archive"},

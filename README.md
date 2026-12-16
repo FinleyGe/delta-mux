@@ -72,17 +72,15 @@ delta-mux
 | `h` / `l` / `←` / `→` | Collapse or jump to parent / expand group or subthreads (or enter child) |
 | `Space` | Collapse / expand selected group or subthread parent |
 | `Enter` | Focus/open the selected worktree's Zellij tab (prompts to resume if closed & sessions exist) |
-| `R` | Resume a previous agent session in this mounted worktree (opens a new pane if tab is already open) |
+| `R` | Resume a previous agent session in this mounted worktree (`d` hides one, `C` clears list without deleting agent files) |
 | `n` | Create a new root worktree (supports selecting multiple repositories) |
 | `f` | Fork selected worktree into an isolated child + generate `handoff.md` |
-| `P` | Manage / switch attached projects (`Enter` opens a project pane, `d` detaches, `Tab` attaches) |
+| `e` | Edit worktree (rename / restore auto-title, tag/group, startup preset, and attached projects) |
 | `d` | Preview merge diff (`child → parent`) or local git diff (`root`) |
 | `m` | Merge forked child into parent (copies conflict prompt on conflicts) |
-| `x` / `u` | Unmount selected worktree & close tab without archiving (or unarchive when archived) |
-| `a` | Archive & unmount (also archives active child threads; preserves Delta history) |
-| `p` | Switch startup preset for the selected worktree |
+| `x` | Unmount selected worktree & close tab without archiving |
+| `a` | Archive & unmount (also archives active child threads) — or unarchive when archived |
 | `o` | Open worktree thread in Delta Desktop |
-| `t` | Edit worktree tag/group |
 | `g` | Toggle grouping (`Tag` ↔ `Repo`, remembered across sessions) |
 | `/` | Filter worktrees |
 | `H` | Toggle showing archived worktrees |

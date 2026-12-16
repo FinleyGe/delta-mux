@@ -179,6 +179,11 @@ zellij_config_path = "~/.config/delta-mux/zellij.kdl"
 
 [keybindings]
 unmount = ["X", "ctrl+u"]
+rename = ["E"]
+tag = ["t"]
+preset = ["p"]
+projects = ["P"]
+unarchive = ["u"]
 help = ["?", "h"]
 settings = [","]
 
@@ -193,21 +198,24 @@ toggle_tui = ["Alt t"]
 		t.Fatalf("LoadFrom failed: %v", err)
 	}
 
-	// Custom bindings override defaults.
+	// Custom bindings override defaults, and legacy rename migrates to edit.
 	if !MatchKey("X", cfg.Keybindings.Unmount) || !MatchKey("ctrl+u", cfg.Keybindings.Unmount) || MatchKey("x", cfg.Keybindings.Unmount) {
 		t.Fatalf("unexpected unmount bindings: %+v", cfg.Keybindings.Unmount)
+	}
+	if !MatchKey("E", cfg.Keybindings.Edit) || MatchKey("e", cfg.Keybindings.Edit) {
+		t.Fatalf("expected legacy rename=['E'] to migrate into Edit, got %+v", cfg.Keybindings.Edit)
 	}
 	if !MatchKey("?", cfg.Keybindings.Help) || !MatchKey("h", cfg.Keybindings.Help) {
 		t.Fatalf("unexpected help bindings: %+v", cfg.Keybindings.Help)
 	}
 	// Unspecified bindings fall back to defaults.
-	if !MatchKey(" ", cfg.Keybindings.ToggleGroup) || !MatchKey("n", cfg.Keybindings.New) || !MatchKey("H", cfg.Keybindings.ShowArchived) || !MatchKey("P", cfg.Keybindings.Projects) {
+	if !MatchKey(" ", cfg.Keybindings.ToggleGroup) || !MatchKey("n", cfg.Keybindings.New) || !MatchKey("H", cfg.Keybindings.ShowArchived) || !MatchKey("a", cfg.Keybindings.Archive) {
 		t.Fatalf("expected default bindings preserved: %+v", cfg.Keybindings)
 	}
 	if MatchKey("h", cfg.Keybindings.ShowArchived) {
 		t.Fatal("case sensitivity failed: lowercase 'h' should not match uppercase 'H'")
 	}
-	// Round-trip save preserves custom keybindings and drops legacy Zellij config fields.
+	// Round-trip save preserves custom keybindings and drops removed/legacy config fields.
 	if err := SaveTo(path, cfg); err != nil {
 		t.Fatalf("SaveTo failed: %v", err)
 	}
@@ -215,8 +223,14 @@ toggle_tui = ["Alt t"]
 	if err != nil {
 		t.Fatalf("read saved config failed: %v", err)
 	}
-	if strings.Contains(string(rawSaved), "zellij_keybindings") || strings.Contains(string(rawSaved), "zellij_config_path") {
-		t.Fatalf("expected legacy zellij config fields to be omitted on save, got:\n%s", string(rawSaved))
+	savedStr := string(rawSaved)
+	for _, legacyKey := range []string{"zellij_keybindings", "zellij_config_path", "\n  unarchive =", "\n  tag =", "\n  rename =", "\n  preset =", "\n  projects ="} {
+		if strings.Contains(savedStr, legacyKey) {
+			t.Fatalf("expected legacy field %q to be omitted on save, got:\n%s", legacyKey, savedStr)
+		}
+	}
+	if !strings.Contains(savedStr, `edit = ["E"]`) {
+		t.Fatalf("expected migrated edit binding in saved config, got:\n%s", savedStr)
 	}
 	reloaded, err := LoadFrom(path)
 	if err != nil {

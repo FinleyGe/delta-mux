@@ -56,9 +56,10 @@ type WorktreeNode struct {
 	WorktreeRef string             `json:"worktree_ref"`
 	OwnerID     string             `json:"owner_id"`
 	MountDir    string             `json:"mount_dir,omitempty"`
-	Worktrees   []AttachedWorktree `json:"worktrees,omitempty"`
-	Sessions    []AgentSession     `json:"sessions,omitempty"`
-	TabName     string             `json:"tab_name,omitempty"`
+	Worktrees      []AttachedWorktree `json:"worktrees,omitempty"`
+	Sessions       []AgentSession     `json:"sessions,omitempty"`
+	HiddenSessions []string           `json:"hidden_sessions,omitempty"`
+	TabName        string             `json:"tab_name,omitempty"`
 	TabID       string             `json:"tab_id,omitempty"`
 	Preset      string             `json:"preset,omitempty"`
 	HandoffFile string             `json:"handoff_file,omitempty"`
@@ -261,6 +262,21 @@ func (n *WorktreeNode) RecordSession(sess AgentSession, maxSessions int) bool {
 		sess.Source = "recorded"
 	}
 
+	// Recording/resuming a session explicitly un-hides it if it was previously hidden.
+	if key := SessionKey(sess.Agent, sess.ID); key != "" && len(n.HiddenSessions) > 0 {
+		kept := n.HiddenSessions[:0]
+		for _, hk := range n.HiddenSessions {
+			if hk != key {
+				kept = append(kept, hk)
+			}
+		}
+		if len(kept) == 0 {
+			n.HiddenSessions = nil
+		} else {
+			n.HiddenSessions = kept
+		}
+	}
+
 	found := false
 	for i := range n.Sessions {
 		cur := &n.Sessions[i]
@@ -315,6 +331,83 @@ func (n *WorktreeNode) RecordSession(sess AgentSession, maxSessions int) bool {
 		n.Sessions = n.Sessions[:maxSessions]
 	}
 	return true
+}
+
+// SessionKey returns the canonical lookup key "<agent>:<id>" for a session, or "" if incomplete.
+func SessionKey(agent, id string) string {
+	a := strings.ToLower(strings.TrimSpace(agent))
+	sid := strings.TrimSpace(id)
+	if a == "" || sid == "" {
+		return ""
+	}
+	return a + ":" + sid
+}
+
+// FilterHiddenSessions returns sessions not listed in n.HiddenSessions.
+func (n WorktreeNode) FilterHiddenSessions(list []AgentSession) []AgentSession {
+	if len(n.HiddenSessions) == 0 || len(list) == 0 {
+		return list
+	}
+	hidden := make(map[string]struct{}, len(n.HiddenSessions))
+	for _, k := range n.HiddenSessions {
+		if k != "" {
+			hidden[k] = struct{}{}
+		}
+	}
+	out := make([]AgentSession, 0, len(list))
+	for _, s := range list {
+		if _, skip := hidden[SessionKey(s.Agent, s.ID)]; skip {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// HideSessions logically hides the given sessions on this node and removes matching entries from n.Sessions.
+// Returns the number of newly hidden sessions.
+func (n *WorktreeNode) HideSessions(items []AgentSession) int {
+	if len(items) == 0 {
+		return 0
+	}
+	hidden := make(map[string]struct{}, len(n.HiddenSessions)+len(items))
+	for _, k := range n.HiddenSessions {
+		if k != "" {
+			hidden[k] = struct{}{}
+		}
+	}
+	added := 0
+	for _, it := range items {
+		k := SessionKey(it.Agent, it.ID)
+		if k == "" {
+			continue
+		}
+		if _, exists := hidden[k]; !exists {
+			hidden[k] = struct{}{}
+			n.HiddenSessions = append(n.HiddenSessions, k)
+			added++
+		}
+	}
+	removedRecorded := 0
+	if len(n.Sessions) > 0 {
+		kept := n.Sessions[:0]
+		for _, s := range n.Sessions {
+			if _, skip := hidden[SessionKey(s.Agent, s.ID)]; skip {
+				removedRecorded++
+				continue
+			}
+			kept = append(kept, s)
+		}
+		if len(kept) == 0 {
+			n.Sessions = nil
+		} else {
+			n.Sessions = kept
+		}
+	}
+	if added == 0 && removedRecorded > 0 {
+		return removedRecorded
+	}
+	return added
 }
 
 // NewNodeID returns a short unique identifier like "wt_a1b2c3d4".
@@ -645,6 +738,32 @@ func (s *Store) SetArchived(id string, archived bool) (WorktreeNode, error) {
 	return n, nil
 }
 
+func (s *Store) resolveIDLocked(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	if _, ok := s.nodes[ref]; ok {
+		return ref
+	}
+	for id, n := range s.nodes {
+		if n.ThreadID == ref || n.TabName == ref {
+			return id
+		}
+	}
+	lower := strings.ToLower(ref)
+	var targetID string
+	for id, n := range s.nodes {
+		if strings.ToLower(n.Name) == lower {
+			targetID = id
+			if !n.Archived {
+				break
+			}
+		}
+	}
+	return targetID
+}
+
 // RecordSession records or refreshes an AgentSession on the node identified by ref.
 func (s *Store) RecordSession(ref string, sess AgentSession) (WorktreeNode, error) {
 	ref = strings.TrimSpace(ref)
@@ -654,28 +773,7 @@ func (s *Store) RecordSession(ref string, sess AgentSession) (WorktreeNode, erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var targetID string
-	if _, ok := s.nodes[ref]; ok {
-		targetID = ref
-	} else {
-		for id, n := range s.nodes {
-			if n.ThreadID == ref || n.TabName == ref {
-				targetID = id
-				break
-			}
-		}
-		if targetID == "" {
-			lower := strings.ToLower(ref)
-			for id, n := range s.nodes {
-				if strings.ToLower(n.Name) == lower {
-					targetID = id
-					if !n.Archived {
-						break
-					}
-				}
-			}
-		}
-	}
+	targetID := s.resolveIDLocked(ref)
 	if targetID == "" {
 		return WorktreeNode{}, fmt.Errorf("worktree %q not found", ref)
 	}
@@ -689,6 +787,32 @@ func (s *Store) RecordSession(ref string, sess AgentSession) (WorktreeNode, erro
 		return WorktreeNode{}, err
 	}
 	return n, nil
+}
+
+// HideSessions logically hides the given sessions on the node identified by ref.
+func (s *Store) HideSessions(ref string, items []AgentSession) (WorktreeNode, int, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return WorktreeNode{}, 0, fmt.Errorf("worktree reference is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	targetID := s.resolveIDLocked(ref)
+	if targetID == "" {
+		return WorktreeNode{}, 0, fmt.Errorf("worktree %q not found", ref)
+	}
+	n := s.nodes[targetID]
+	hidden := n.HideSessions(items)
+	if hidden == 0 {
+		return n, 0, nil
+	}
+	n.UpdatedAt = time.Now().UTC()
+	s.nodes[targetID] = n
+	if err := s.saveLocked(); err != nil {
+		return WorktreeNode{}, 0, err
+	}
+	return n, hidden, nil
 }
 
 // ChildrenOf returns direct children of parentID.

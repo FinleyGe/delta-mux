@@ -181,6 +181,11 @@ func (c *IPCClient) PostJSON(ctx context.Context, path string, reqBody any, out 
 	return c.doJSON(ctx, http.MethodPost, path, reqBody, out)
 }
 
+// DeleteJSON performs DELETE on path with reqBody and decodes JSON into out.
+func (c *IPCClient) DeleteJSON(ctx context.Context, path string, reqBody any, out any) error {
+	return c.doJSON(ctx, http.MethodDelete, path, reqBody, out)
+}
+
 func (c *IPCClient) doJSON(ctx context.Context, method, path string, reqBody any, out any) error {
 	var bodyReader io.Reader
 	if reqBody != nil {

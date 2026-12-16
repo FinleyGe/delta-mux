@@ -497,7 +497,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			for _, d := range dirs {
 				disc = append(disc, discoveredByDir[d]...)
 			}
-			merged := sessions.MergeSessions(views[i].Node.Sessions, disc, dirs, "", "")
+			merged := views[i].Node.FilterHiddenSessions(sessions.MergeSessions(views[i].Node.Sessions, disc, dirs, "", ""))
 			views[i].SessionCount = len(merged)
 			if views[i].Node.EffectiveNameSource() == store.NameSourceAuto {
 				if bestTitle, ok := sessions.PickBestTitle(merged); ok && bestTitle != views[i].Node.Name {
@@ -747,8 +747,20 @@ func (s *Server) handleWorktreeAction(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session": sess})
+		case http.MethodDelete:
+			var req HideSessionsRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+				return
+			}
+			resp, err := s.hideNodeSessions(id, req)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, resp)
 		default:
-			writeErr(w, http.StatusMethodNotAllowed, "GET or POST required")
+			writeErr(w, http.StatusMethodNotAllowed, "GET, POST, or DELETE required")
 		}
 
 	case "diff":
@@ -876,7 +888,7 @@ func (s *Server) handleWorktreeAction(w http.ResponseWriter, r *http.Request) {
 					disc = append(disc, discoveredMap[d]...)
 				}
 			}
-			merged := sessions.MergeSessions(node.Sessions, disc, dirs, "", "")
+			merged := node.FilterHiddenSessions(sessions.MergeSessions(node.Sessions, disc, dirs, "", ""))
 			if bestTitle, found := sessions.PickBestTitle(merged); found {
 				node.Name = bestTitle
 				s.syncNodeTabName(r.Context(), &node)
@@ -1620,8 +1632,42 @@ func (s *Server) listNodeSessions(ref, agentFilter, cwdFilter string) (SessionsR
 	for _, d := range activeDirs {
 		discovered = append(discovered, discoveredMap[d]...)
 	}
-	resp.Sessions = sessions.MergeSessions(node.Sessions, discovered, activeDirs, agentFilter, cwdFilter)
+	resp.Sessions = node.FilterHiddenSessions(sessions.MergeSessions(node.Sessions, discovered, activeDirs, agentFilter, cwdFilter))
 	return resp, nil
+}
+
+func (s *Server) hideNodeSessions(ref string, req HideSessionsRequest) (HideSessionsResponse, error) {
+	node, ok := s.Store.Get(ref)
+	if !ok {
+		return HideSessionsResponse{}, fmt.Errorf("worktree %q not found", ref)
+	}
+	var toHide []store.AgentSession
+	if req.All {
+		listed, err := s.listNodeSessions(node.ID, "", "")
+		if err != nil {
+			return HideSessionsResponse{}, err
+		}
+		toHide = append(toHide, listed.Sessions...)
+	} else {
+		sid := strings.TrimSpace(req.ID)
+		agent := strings.ToLower(strings.TrimSpace(req.Agent))
+		if sid == "" || agent == "" {
+			return HideSessionsResponse{}, fmt.Errorf("session id and agent are required (or pass all=true)")
+		}
+		toHide = []store.AgentSession{{ID: sid, Agent: agent}}
+	}
+	_, hiddenCount, err := s.Store.HideSessions(node.ID, toHide)
+	if err != nil {
+		return HideSessionsResponse{}, err
+	}
+	refreshed, err := s.listNodeSessions(node.ID, "", "")
+	if err != nil {
+		return HideSessionsResponse{}, err
+	}
+	return HideSessionsResponse{
+		Hidden:   hiddenCount,
+		Sessions: refreshed.Sessions,
+	}, nil
 }
 
 func (s *Server) recordNodeSession(ref string, req RecordSessionRequest) (store.AgentSession, error) {

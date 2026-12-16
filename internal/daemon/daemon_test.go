@@ -1196,6 +1196,49 @@ func TestDaemonSessionsAndResumeFocus(t *testing.T) {
 		t.Fatalf("expected SkipResumePrompt=true on NewSession focus, got %+v", spec)
 	}
 
+	// DELETE /api/worktrees/{id}/sessions logically hides one discovered session without deleting files on disk.
+	var hideOne HideSessionsResponse
+	if err := client.DeleteJSON(ctx, "/api/worktrees/"+nodeID+"/sessions", HideSessionsRequest{
+		ID:    "agy-disc-1",
+		Agent: "agy",
+	}, &hideOne); err != nil {
+		t.Fatalf("hide single session: %v", err)
+	}
+	if hideOne.Hidden != 1 || len(hideOne.Sessions) != 2 {
+		t.Fatalf("expected 1 hidden and 2 remaining sessions, got %+v", hideOne)
+	}
+	for _, s := range hideOne.Sessions {
+		if s.ID == "agy-disc-1" {
+			t.Fatalf("agy-disc-1 should be excluded after hide: %+v", hideOne.Sessions)
+		}
+	}
+	// /api/state SessionCount reflects the hidden session.
+	var snapAfterHide StateSnapshot
+	if err := client.GetJSON(ctx, "/api/state", &snapAfterHide); err != nil {
+		t.Fatalf("get state after hide: %v", err)
+	}
+	if len(snapAfterHide.Nodes) != 1 || snapAfterHide.Nodes[0].SessionCount != 2 {
+		t.Fatalf("expected SessionCount=2 after hiding 1 session, got %+v", snapAfterHide.Nodes)
+	}
+
+	// DELETE /api/worktrees/{id}/sessions with all=true hides all remaining sessions.
+	var hideAll HideSessionsResponse
+	if err := client.DeleteJSON(ctx, "/api/worktrees/"+nodeID+"/sessions", HideSessionsRequest{
+		All: true,
+	}, &hideAll); err != nil {
+		t.Fatalf("hide all sessions: %v", err)
+	}
+	if hideAll.Hidden != 2 || len(hideAll.Sessions) != 0 {
+		t.Fatalf("expected 2 hidden and 0 remaining sessions, got %+v", hideAll)
+	}
+	var listedEmpty SessionsResponse
+	if err := client.GetJSON(ctx, "/api/worktrees/"+nodeID+"/sessions", &listedEmpty); err != nil {
+		t.Fatalf("list sessions after clear: %v", err)
+	}
+	if len(listedEmpty.Sessions) != 0 {
+		t.Fatalf("expected 0 sessions after clear, got %+v", listedEmpty.Sessions)
+	}
+
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("daemon exited with error: %v", err)

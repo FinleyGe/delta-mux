@@ -122,6 +122,8 @@ func (m sessionPickerModel) View() string {
 		m.cursor,
 		m.agent,
 		false,
+		"",
+		"",
 	)
 	if m.width > 0 && m.height > 0 {
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
@@ -155,7 +157,7 @@ func RunSessionPicker(opts SessionPickerOptions) (SessionPickerResult, error) {
 	return SessionPickerResult{Action: "cancel"}, nil
 }
 
-func renderSessionListBox(title, subtitle string, sessions []store.AgentSession, cursor int, newAgentLabel string, showAgentBadge bool) string {
+func renderSessionListBox(title, subtitle string, sessions []store.AgentSession, cursor int, newAgentLabel string, showAgentBadge bool, notice string, footerHint string) string {
 	var b strings.Builder
 	b.WriteString(styleModalTitle.Render(title))
 	b.WriteString("\n")
@@ -249,8 +251,14 @@ func renderSessionListBox(title, subtitle string, sessions []store.AgentSession,
 		b.WriteString(styleKeyHint.Render("  "+newLabel) + "\n")
 	}
 
+	if strings.TrimSpace(notice) != "" {
+		b.WriteString("\n" + styleWarn.Render("  "+notice) + "\n")
+	}
 	b.WriteString("\n")
-	b.WriteString(styleMuted.Render("↑/↓ or j/k move  ·  1-9 quick select  ·  Enter confirm  ·  n new  ·  Esc cancel"))
+	if strings.TrimSpace(footerHint) == "" {
+		footerHint = "↑/↓ or j/k move  ·  1-9 quick select  ·  Enter confirm  ·  n new  ·  Esc cancel"
+	}
+	b.WriteString(styleMuted.Render(footerHint))
 	return styleModal.Render(b.String())
 }
 

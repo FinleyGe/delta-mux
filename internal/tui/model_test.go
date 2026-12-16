@@ -527,18 +527,32 @@ func TestMultiProjectUIAndModals(t *testing.T) {
 		t.Fatalf("expected multi-repo subtitle and detail list in view:\n%s", v)
 	}
 
-	// Press 'P' to open Manage Projects modal.
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'P'}})
+	// Press 'e' to open unified Edit Worktree modal, then Shift+Tab + Enter to open Manage Projects sub-view.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	m = updated.(Model)
+	if m.modal != modalEdit {
+		t.Fatalf("expected modalEdit on 'e', got %v", m.modal)
+	}
+	vEdit := m.View()
+	if !strings.Contains(vEdit, "Edit Worktree") || !strings.Contains(vEdit, "Manage attached projects (2 attached)") {
+		t.Fatalf("expected Edit Worktree modal with Projects entry:\n%s", vEdit)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	m = updated.(Model)
+	if m.editModal.focus != 3 {
+		t.Fatalf("expected Shift+Tab from Name to jump to Projects (focus=3), got %d", m.editModal.focus)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(Model)
 	if m.modal != modalProjects {
-		t.Fatalf("expected modalProjects on 'P', got %v", m.modal)
+		t.Fatalf("expected modalProjects on Enter at Projects row, got %v", m.modal)
 	}
 	vProj := m.View()
 	if !strings.Contains(vProj, "Manage Projects") || !strings.Contains(vProj, "FastGPT") {
 		t.Fatalf("expected Manage Projects modal with unattached FastGPT candidate:\n%s", vProj)
 	}
 
-	// Multi-repo node opens 'P' focused on Attached Projects (focus=0) so Enter opens a pane immediately.
+	// Multi-repo node opens Projects focused on Attached Projects (focus=0) so Enter opens a pane immediately.
 	if m.projectsModal.focus != 0 {
 		t.Fatalf("expected multi-repo projects modal to default to focus=0, got %d", m.projectsModal.focus)
 	}
@@ -557,8 +571,14 @@ func TestMultiProjectUIAndModals(t *testing.T) {
 	if attachAct.kind != projectsActionAttach || attachAct.repoPath != "/Volumes/Code/FastGPT" {
 		t.Fatalf("expected attach action for FastGPT, got %+v", attachAct)
 	}
+	// Esc in Projects sub-view returns to Edit Worktree modal.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if m.modal != modalEdit {
+		t.Fatalf("expected Esc from modalProjects to return to modalEdit, got %v", m.modal)
+	}
 
-	// Single-repo node opens 'P' focused on Attach Repository (focus=1).
+	// Single-repo node opens Projects focused on Attach Repository (focus=1).
 	singleNode := daemon.NodeView{
 		Node: store.WorktreeNode{
 			ID:       "wt_single",
@@ -1023,5 +1043,102 @@ func TestArchiveConfirmShowsActiveChildCount(t *testing.T) {
 	viewLeaf := m.View()
 	if strings.Contains(viewLeaf, "child worktree") {
 		t.Fatalf("did not expect leaf archive confirm modal to mention child worktrees, got:\n%s", viewLeaf)
+	}
+}
+
+func TestEditModalAndArchiveToggleAndSessionHide(t *testing.T) {
+	nodes := sampleNodes()
+	// Mark root1 as auto-titled so we verify editing only tag/preset does NOT flip renameChanged.
+	nodes[0].Node.NameSource = store.NameSourceAuto
+
+	em := initEditModal(nodes[0], []string{"agy", "claude", "shell"}, "agy")
+	// Move to Tag (focus=1), type suffix, move to Preset (focus=2), cycle right to claude, hit Enter.
+	em.update(tea.KeyMsg{Type: tea.KeyTab})
+	if em.focus != 1 {
+		t.Fatalf("expected focus=1 (Tag), got %d", em.focus)
+	}
+	em.tagInput.SetValue("Perf")
+	em.update(tea.KeyMsg{Type: tea.KeyTab})
+	if em.focus != 2 {
+		t.Fatalf("expected focus=2 (Preset), got %d", em.focus)
+	}
+	em.update(tea.KeyMsg{Type: tea.KeyRight})
+	saveAct, _ := em.update(tea.KeyMsg{Type: tea.KeyEnter})
+	if saveAct.kind != editActionSave || saveAct.renameChanged || !saveAct.tagChanged || saveAct.newTag != "Perf" || !saveAct.presetChanged || saveAct.newPreset != "claude" {
+		t.Fatalf("unexpected save action when editing tag+preset only: %+v", saveAct)
+	}
+
+	// Clearing Name requests auto-title restoration.
+	emAuto := initEditModal(nodes[0], []string{"agy", "claude"}, "agy")
+	emAuto.nameInput.SetValue("")
+	autoAct, _ := emAuto.update(tea.KeyMsg{Type: tea.KeyEnter})
+	if autoAct.kind != editActionSave || !autoAct.renameChanged || !autoAct.autoName {
+		t.Fatalf("expected clearing Name to set renameChanged+autoName, got %+v", autoAct)
+	}
+
+	// Archived node only exposes Name and Tag (maxFocus=1).
+	archivedNode := nodes[4]
+	emArch := initEditModal(archivedNode, []string{"agy", "claude"}, "agy")
+	if emArch.maxFocus() != 1 {
+		t.Fatalf("expected archived node edit modal maxFocus=1, got %d", emArch.maxFocus())
+	}
+
+	// 'a' toggles archive/unarchive: on archived node triggers unarchive directly (busy=true, no confirm modal).
+	m := New(Options{})
+	m.width = 120
+	m.height = 34
+	updated, _ := m.Update(stateLoadedMsg{
+		state: daemon.StateSnapshot{
+			DefaultPreset: "agy",
+			Presets:       config.DefaultConfig().Presets,
+			PresetOrder:   []string{"agy", "claude", "shell"},
+			Nodes:         nodes,
+		},
+	})
+	m = updated.(Model)
+	// Show archived, expand wt_root1, move to wt_archived, press 'a'.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'H'}})
+	m = updated.(Model)
+	m.expandedNodes["wt_root1"] = true
+	m.rebuildRows("wt_archived")
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = updated.(Model)
+	if !m.busy || !strings.Contains(m.busyLabel, "Unarchiving") || m.modal != modalNone {
+		t.Fatalf("expected 'a' on archived node to start unarchiving directly, got busy=%v label=%q modal=%v", m.busy, m.busyLabel, m.modal)
+	}
+
+	// Resume modal: 'd' hides selected session, 'C' requires double-press confirmation, Esc cancels confirm first.
+	sessions := []store.AgentSession{
+		{ID: "s1", Agent: "omp", Title: "First"},
+		{ID: "s2", Agent: "claude", Title: "Second"},
+	}
+	rm := initResumeModal(nodes[0], sessions, "omp", false)
+	hideAct := rm.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	if hideAct.kind != resumeActionHide || hideAct.sessionID != "s1" || hideAct.agent != "omp" {
+		t.Fatalf("expected resumeActionHide for s1, got %+v", hideAct)
+	}
+	// First 'C' arms confirmClear, Esc disarms without closing.
+	armAct := rm.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'C'}})
+	if armAct.kind != resumeActionNone || !rm.confirmClear {
+		t.Fatalf("expected first 'C' to arm confirmClear, got act=%+v confirm=%v", armAct, rm.confirmClear)
+	}
+	if !strings.Contains(rm.view(), "Press C again") {
+		t.Fatalf("expected clear confirmation hint in resume modal view:\n%s", rm.view())
+	}
+	cancelConfirm := rm.update(tea.KeyMsg{Type: tea.KeyEsc})
+	if cancelConfirm.kind != resumeActionNone || rm.confirmClear {
+		t.Fatalf("expected Esc to cancel confirmClear without closing, got act=%+v confirm=%v", cancelConfirm, rm.confirmClear)
+	}
+	// Double 'C' emits resumeActionClearAll.
+	rm.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'C'}})
+	clearAct := rm.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'C'}})
+	if clearAct.kind != resumeActionClearAll {
+		t.Fatalf("expected second 'C' to emit resumeActionClearAll, got %+v", clearAct)
+	}
+	// setSessions clamps cursor onto "[+] Start new session" when list shrinks to empty.
+	rm.cursor = 1
+	rm.setSessions(nil)
+	if rm.cursor != 0 {
+		t.Fatalf("expected cursor clamped to 0 when sessions cleared, got %d", rm.cursor)
 	}
 }

@@ -215,6 +215,42 @@ func TestRecordSessionPersistenceAndOrdering(t *testing.T) {
 	if len(capNode.Sessions) != 10 || capNode.Sessions[0].ID != "s-39" || capNode.Sessions[9].ID != "s-30" {
 		t.Fatalf("unexpected capped sessions: len=%d first=%v last=%v", len(capNode.Sessions), capNode.Sessions[0].ID, capNode.Sessions[len(capNode.Sessions)-1].ID)
 	}
+
+	// Verify logical session hiding filters both recorded and discovered sessions and persists across reopen.
+	updatedAfterHide, hiddenCount, err := s2.HideSessions(node.ID, []AgentSession{
+		{ID: "sess-1", Agent: "agy"},
+		{ID: "disc-9", Agent: "omp"},
+	})
+	if err != nil {
+		t.Fatalf("HideSessions failed: %v", err)
+	}
+	if hiddenCount != 2 {
+		t.Fatalf("expected 2 hidden sessions, got %d", hiddenCount)
+	}
+	if len(updatedAfterHide.Sessions) != 1 || updatedAfterHide.Sessions[0].ID != "sess-2" {
+		t.Fatalf("expected sess-1 removed from recorded Sessions, got %+v", updatedAfterHide.Sessions)
+	}
+	filtered := updatedAfterHide.FilterHiddenSessions([]AgentSession{
+		{ID: "sess-1", Agent: "agy"},
+		{ID: "sess-2", Agent: "claude"},
+		{ID: "disc-9", Agent: "omp"},
+	})
+	if len(filtered) != 1 || filtered[0].ID != "sess-2" {
+		t.Fatalf("expected only sess-2 visible after FilterHiddenSessions, got %+v", filtered)
+	}
+
+	// Recording a previously hidden session explicitly un-hides it.
+	unhidden, err := s2.RecordSession(node.ID, AgentSession{ID: "disc-9", Agent: "omp", Title: "Back"})
+	if err != nil {
+		t.Fatalf("RecordSession unhide failed: %v", err)
+	}
+	filtered2 := unhidden.FilterHiddenSessions([]AgentSession{
+		{ID: "sess-1", Agent: "agy"},
+		{ID: "disc-9", Agent: "omp"},
+	})
+	if len(filtered2) != 1 || filtered2[0].ID != "disc-9" {
+		t.Fatalf("expected disc-9 un-hidden after RecordSession, got %+v", filtered2)
+	}
 }
 
 func TestNewUUIDv4(t *testing.T) {

@@ -41,12 +41,8 @@ type KeybindingsConfig struct {
 	Merge        []string `toml:"merge" json:"merge"`
 	Unmount      []string `toml:"unmount" json:"unmount"`
 	Archive      []string `toml:"archive" json:"archive"`
-	Unarchive    []string `toml:"unarchive" json:"unarchive"`
+	Edit         []string `toml:"edit" json:"edit"`
 	OpenDelta    []string `toml:"open_delta" json:"open_delta"`
-	Tag          []string `toml:"tag" json:"tag"`
-	Rename       []string `toml:"rename" json:"rename"`
-	Preset       []string `toml:"preset" json:"preset"`
-	Projects     []string `toml:"projects" json:"projects"`
 	Group        []string `toml:"group" json:"group"`
 	Filter       []string `toml:"filter" json:"filter"`
 	ShowArchived []string `toml:"show_archived" json:"show_archived"`
@@ -72,12 +68,8 @@ func DefaultKeybindings() KeybindingsConfig {
 		Merge:        []string{"m"},
 		Unmount:      []string{"x"},
 		Archive:      []string{"a"},
-		Unarchive:    []string{"u"},
+		Edit:         []string{"e"},
 		OpenDelta:    []string{"o"},
-		Tag:          []string{"t"},
-		Rename:       []string{"e"},
-		Preset:       []string{"p"},
-		Projects:     []string{"P"},
 		Group:        []string{"g"},
 		Filter:       []string{"/"},
 		ShowArchived: []string{"H"},
@@ -122,12 +114,8 @@ func (k KeybindingsConfig) WithDefaults() KeybindingsConfig {
 		Merge:        mergeKeySlice(d.Merge, k.Merge),
 		Unmount:      mergeKeySlice(d.Unmount, k.Unmount),
 		Archive:      mergeKeySlice(d.Archive, k.Archive),
-		Unarchive:    mergeKeySlice(d.Unarchive, k.Unarchive),
+		Edit:         mergeKeySlice(d.Edit, k.Edit),
 		OpenDelta:    mergeKeySlice(d.OpenDelta, k.OpenDelta),
-		Tag:          mergeKeySlice(d.Tag, k.Tag),
-		Rename:       mergeKeySlice(d.Rename, k.Rename),
-		Preset:       mergeKeySlice(d.Preset, k.Preset),
-		Projects:     mergeKeySlice(d.Projects, k.Projects),
 		Group:        mergeKeySlice(d.Group, k.Group),
 		Filter:       mergeKeySlice(d.Filter, k.Filter),
 		ShowArchived: mergeKeySlice(d.ShowArchived, k.ShowArchived),
@@ -432,6 +420,16 @@ func LoadFrom(path string) (Config, error) {
 		}
 		cfg.Presets[name] = preset
 	}
+	if !md.IsDefined("keybindings", "edit") && md.IsDefined("keybindings", "rename") {
+		var legacy struct {
+			Keybindings struct {
+				Rename []string `toml:"rename"`
+			} `toml:"keybindings"`
+		}
+		if _, lErr := toml.Decode(string(data), &legacy); lErr == nil && len(legacy.Keybindings.Rename) > 0 {
+			fileCfg.Keybindings.Edit = legacy.Keybindings.Rename
+		}
+	}
 	cfg.Keybindings = fileCfg.Keybindings.WithDefaults()
 	return cfg, nil
 }
@@ -609,11 +607,8 @@ fork = ["f"]
 diff = ["d"]
 merge = ["m"]
 archive = ["a"]
-unarchive = ["u"]
+edit = ["e"]
 open_delta = ["o"]
-tag = ["t"]
-preset = ["p"]
-projects = ["P"]
 group = ["g"]
 filter = ["/"]
 show_archived = ["H"]

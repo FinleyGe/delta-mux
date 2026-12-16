@@ -21,10 +21,9 @@ const (
 	modalNone activeModal = iota
 	modalNew
 	modalFork
+	modalEdit
 	modalProjects
 	modalResume
-	modalTag
-	modalRename
 	modalUnmountConfirm
 	modalArchiveConfirm
 	modalMergeConfirm
@@ -555,7 +554,221 @@ func (s projectsModalState) view() string {
 		b.WriteString("\n" + styleWarn.Render("  "+s.inlineNotice) + "\n")
 	}
 	b.WriteString("\n")
-	b.WriteString(styleMuted.Render("Tab complete/switch  ·  ↑/↓ pick/section  ·  Enter open/attach  ·  d detach  ·  Esc close"))
+	b.WriteString(styleMuted.Render("Tab complete/switch  ·  ↑/↓ pick/section  ·  Enter open/attach  ·  d detach  ·  Esc back"))
+	return styleModal.Render(b.String())
+}
+
+type editActionKind int
+
+const (
+	editActionNone editActionKind = iota
+	editActionClose
+	editActionSave
+	editActionOpenProjects
+)
+
+type editAction struct {
+	kind          editActionKind
+	renameChanged bool
+	newName       string
+	autoName      bool
+	tagChanged    bool
+	newTag        string
+	presetChanged bool
+	newPreset     string
+}
+
+type editModalState struct {
+	node           daemon.NodeView
+	origName       string
+	origNameSource string
+	origTag        string
+	origPreset     string
+	presets        []string
+	presetIdx      int
+	focus          int // 0=name, 1=tag, 2=preset, 3=projects (archived: 0=name, 1=tag)
+	nameInput      textinput.Model
+	tagInput       textinput.Model
+}
+
+func initEditModal(nv daemon.NodeView, presets []string, defaultPreset string) editModalState {
+	ni := textinput.New()
+	ni.Placeholder = "Auto title (leave empty)"
+	ni.CharLimit = 120
+	ni.Width = 48
+	styleTextInput(&ni)
+	ni.SetValue(nv.Node.Name)
+	ni.CursorEnd()
+
+	ti := textinput.New()
+	ti.Placeholder = "e.g. Feat, Perf (empty = Untagged)"
+	ti.CharLimit = 48
+	ti.Width = 48
+	styleTextInput(&ti)
+	ti.SetValue(nv.Node.Tag)
+	ti.CursorEnd()
+
+	presetList := append([]string(nil), presets...)
+	if len(presetList) == 0 {
+		presetList = []string{"agy", "claude", "codex", "omp", "shell"}
+	}
+	wantPreset := strings.TrimSpace(nv.Node.Preset)
+	if wantPreset == "" {
+		wantPreset = strings.TrimSpace(defaultPreset)
+	}
+	presetIdx := 0
+	for i, p := range presetList {
+		if p == wantPreset {
+			presetIdx = i
+			break
+		}
+	}
+	origPreset := presetList[presetIdx]
+
+	st := editModalState{
+		node:           nv,
+		origName:       strings.TrimSpace(nv.Node.Name),
+		origNameSource: nv.Node.EffectiveNameSource(),
+		origTag:        strings.TrimSpace(nv.Node.Tag),
+		origPreset:     origPreset,
+		presets:        presetList,
+		presetIdx:      presetIdx,
+		focus:          0,
+		nameInput:      ni,
+		tagInput:       ti,
+	}
+	st.applyFocus()
+	return st
+}
+
+func (s editModalState) maxFocus() int {
+	if s.node.Node.Archived {
+		return 1
+	}
+	return 3
+}
+
+func (s *editModalState) applyFocus() {
+	s.nameInput.Blur()
+	s.tagInput.Blur()
+	switch s.focus {
+	case 0:
+		s.nameInput.Focus()
+	case 1:
+		s.tagInput.Focus()
+	}
+}
+
+func (s editModalState) buildSaveAction() editAction {
+	newName := strings.TrimSpace(s.nameInput.Value())
+	renameChanged := false
+	autoName := false
+	if newName == "" {
+		if s.origName != "" || s.origNameSource != store.NameSourceAuto {
+			renameChanged = true
+			autoName = true
+		}
+	} else if newName != s.origName {
+		renameChanged = true
+	}
+
+	newTag := strings.TrimSpace(s.tagInput.Value())
+	tagChanged := newTag != s.origTag
+
+	newPreset := ""
+	presetChanged := false
+	if !s.node.Node.Archived && len(s.presets) > 0 {
+		newPreset = s.presets[s.presetIdx]
+		presetChanged = newPreset != s.origPreset
+	}
+
+	return editAction{
+		kind:          editActionSave,
+		renameChanged: renameChanged,
+		newName:       newName,
+		autoName:      autoName,
+		tagChanged:    tagChanged,
+		newTag:        newTag,
+		presetChanged: presetChanged,
+		newPreset:     newPreset,
+	}
+}
+
+func (s *editModalState) update(msg tea.KeyMsg) (editAction, tea.Cmd) {
+	var cmd tea.Cmd
+	count := s.maxFocus() + 1
+	switch msg.String() {
+	case "esc":
+		return editAction{kind: editActionClose}, nil
+	case "tab", "down":
+		s.focus = (s.focus + 1) % count
+		s.applyFocus()
+		return editAction{}, nil
+	case "shift+tab", "up":
+		s.focus = (s.focus - 1 + count) % count
+		s.applyFocus()
+		return editAction{}, nil
+	case "left":
+		if s.focus == 2 && len(s.presets) > 0 {
+			s.presetIdx = (s.presetIdx - 1 + len(s.presets)) % len(s.presets)
+			return editAction{}, nil
+		}
+	case "right":
+		if s.focus == 2 && len(s.presets) > 0 {
+			s.presetIdx = (s.presetIdx + 1) % len(s.presets)
+			return editAction{}, nil
+		}
+	case " ":
+		if s.focus == 3 {
+			return editAction{kind: editActionOpenProjects}, nil
+		}
+	case "ctrl+s":
+		return s.buildSaveAction(), nil
+	case "enter":
+		if s.focus == 3 {
+			return editAction{kind: editActionOpenProjects}, nil
+		}
+		return s.buildSaveAction(), nil
+	}
+
+	switch s.focus {
+	case 0:
+		s.nameInput, cmd = s.nameInput.Update(msg)
+	case 1:
+		s.tagInput, cmd = s.tagInput.Update(msg)
+	}
+	return editAction{}, cmd
+}
+
+func (s editModalState) view() string {
+	var b strings.Builder
+	b.WriteString(styleModalTitle.Render("Edit Worktree"))
+	b.WriteString("\n")
+	b.WriteString(styleMuted.Render(fmt.Sprintf("%s  ·  title:%s", s.node.Node.RepoSummary(), s.origNameSource)))
+	b.WriteString("\n\n")
+
+	b.WriteString(fieldLabel("Name", s.focus == 0) + styleMuted.Render("  (empty = restore auto title)") + "\n")
+	b.WriteString("  " + s.nameInput.View() + "\n\n")
+
+	b.WriteString(fieldLabel("Tag / Group", s.focus == 1) + styleMuted.Render("  (empty = Untagged)") + "\n")
+	b.WriteString("  " + s.tagInput.View() + "\n\n")
+
+	if !s.node.Node.Archived {
+		b.WriteString(fieldLabel("Startup Preset", s.focus == 2) + styleMuted.Render("  (←/→ to switch)") + "\n")
+		b.WriteString("  " + renderPresetPills(s.presets, s.presetIdx, s.focus == 2) + "\n\n")
+
+		attachedCount := len(s.node.Node.EffectiveWorktrees())
+		projLabel := fmt.Sprintf("Manage attached projects (%d attached) →", attachedCount)
+		b.WriteString(fieldLabel("Projects", s.focus == 3) + styleMuted.Render("  (Enter to attach / detach / open pane)") + "\n")
+		if s.focus == 3 {
+			b.WriteString("  " + styleRowSelected.Render(" "+projLabel+" ") + "\n\n")
+		} else {
+			b.WriteString("  " + styleKeyHint.Render(" "+projLabel+" ") + "\n\n")
+		}
+		b.WriteString(styleMuted.Render("Tab/↑↓ move  ·  ←/→ preset  ·  Enter save / manage projects  ·  Esc cancel"))
+	} else {
+		b.WriteString(styleMuted.Render("Tab/↑↓ move  ·  Enter save  ·  Esc cancel"))
+	}
 	return styleModal.Render(b.String())
 }
 
@@ -726,6 +939,8 @@ const (
 	resumeActionClose
 	resumeActionResume
 	resumeActionNew
+	resumeActionHide
+	resumeActionClearAll
 )
 
 type resumeAction struct {
@@ -741,6 +956,7 @@ type resumeModalState struct {
 	cursor            int
 	openPaneIfTabOpen bool
 	presetName        string
+	confirmClear      bool
 }
 
 func initResumeModal(nv daemon.NodeView, sessions []store.AgentSession, presetName string, openPaneIfTabOpen bool) resumeModalState {
@@ -756,10 +972,31 @@ func initResumeModal(nv daemon.NodeView, sessions []store.AgentSession, presetNa
 	}
 }
 
+func (s *resumeModalState) setSessions(list []store.AgentSession) {
+	s.sessions = list
+	s.confirmClear = false
+	if s.cursor > len(s.sessions) {
+		s.cursor = len(s.sessions)
+	}
+	if s.cursor < 0 {
+		s.cursor = 0
+	}
+}
+
 func (s *resumeModalState) update(msg tea.KeyMsg) resumeAction {
 	total := len(s.sessions) + 1
-	switch msg.String() {
-	case "esc", "q":
+	key := msg.String()
+	if key != "C" && key != "esc" {
+		s.confirmClear = false
+	}
+	switch key {
+	case "esc":
+		if s.confirmClear {
+			s.confirmClear = false
+			return resumeAction{}
+		}
+		return resumeAction{kind: resumeActionClose}
+	case "q":
 		return resumeAction{kind: resumeActionClose}
 	case "up", "k":
 		if s.cursor > 0 {
@@ -773,6 +1010,26 @@ func (s *resumeModalState) update(msg tea.KeyMsg) resumeAction {
 		return resumeAction{}
 	case "n":
 		return resumeAction{kind: resumeActionNew}
+	case "d", "backspace", "delete":
+		if s.cursor >= 0 && s.cursor < len(s.sessions) {
+			sess := s.sessions[s.cursor]
+			return resumeAction{
+				kind:      resumeActionHide,
+				sessionID: sess.ID,
+				agent:     sess.Agent,
+			}
+		}
+		return resumeAction{}
+	case "C":
+		if len(s.sessions) == 0 {
+			return resumeAction{}
+		}
+		if s.confirmClear {
+			s.confirmClear = false
+			return resumeAction{kind: resumeActionClearAll}
+		}
+		s.confirmClear = true
+		return resumeAction{}
 	case "enter":
 		if s.cursor >= 0 && s.cursor < len(s.sessions) {
 			sess := s.sessions[s.cursor]
@@ -785,7 +1042,6 @@ func (s *resumeModalState) update(msg tea.KeyMsg) resumeAction {
 		}
 		return resumeAction{kind: resumeActionNew}
 	default:
-		key := msg.String()
 		if len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
 			idx := int(key[0] - '1')
 			if idx < len(s.sessions) {
@@ -807,6 +1063,14 @@ func (s resumeModalState) view() string {
 	if s.node.TabOpen && s.openPaneIfTabOpen {
 		subtitle += "  ·  opens in a new pane"
 	}
+	notice := ""
+	if s.confirmClear {
+		notice = fmt.Sprintf("Press C again to hide all %d session(s) from this list (Esc cancels; agent files on disk are kept)", len(s.sessions))
+	}
+	footer := "↑/↓ move  ·  Enter start new  ·  n new  ·  Esc cancel"
+	if len(s.sessions) > 0 {
+		footer = "↑/↓ move  ·  1-9 select  ·  Enter confirm  ·  n new  ·  d hide  ·  C clear  ·  Esc cancel"
+	}
 	return renderSessionListBox(
 		"Resume Agent Session",
 		subtitle,
@@ -814,6 +1078,8 @@ func (s resumeModalState) view() string {
 		s.cursor,
 		s.presetName,
 		true,
+		notice,
+		footer,
 	)
 }
 
@@ -1126,13 +1392,9 @@ func renderHelpModal(snap daemon.StateSnapshot, maxW, maxH int) string {
 		{config.FormatKeys(kb.Fork), "Fork isolated child + handoff"},
 		{config.FormatKeys(kb.Diff), "Preview merge / local diff"},
 		{config.FormatKeys(kb.Merge), "Merge forked child into parent"},
-		{config.FormatKeys(kb.Archive), "Archive & unmount (no delete)"},
-		{config.FormatKeys(kb.Unarchive), "Unarchive (or unmount active)"},
+		{config.FormatKeys(kb.Archive), "Archive / unarchive worktree (no delete)"},
+		{config.FormatKeys(kb.Edit), "Edit worktree (name, tag, preset, projects)"},
 		{config.FormatKeys(kb.OpenDelta), "Open thread in Delta Desktop"},
-		{config.FormatKeys(kb.Tag), "Edit tag / group"},
-		{config.FormatKeys(kb.Rename), "Rename worktree & Delta thread"},
-		{config.FormatKeys(kb.Preset), "Switch worktree startup preset"},
-		{config.FormatKeys(kb.Projects), "Manage / switch attached projects"},
 	}
 
 	navItems := []bindItem{
