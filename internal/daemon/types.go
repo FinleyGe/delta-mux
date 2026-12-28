@@ -8,7 +8,7 @@ import (
 
 // DaemonAPIVersion is bumped whenever daemon IPC routes or schemas change incompatibly.
 // Clients automatically replace stale daemons running an older API version.
-const DaemonAPIVersion = 20
+const DaemonAPIVersion = 21
 
 // HealthResponse is returned by GET /health.
 type HealthResponse struct {
@@ -61,6 +61,7 @@ type StateSnapshot struct {
 	DataDir           string                         `json:"data_dir"`
 	ConfigPath        string                         `json:"config_path,omitempty"`
 	MuxName           string                         `json:"mux_name"`
+	MuxSession        string                         `json:"mux_session,omitempty"`
 	ZellijSession     string                         `json:"zellij_session"`
 	DefaultPreset     string                         `json:"default_preset"`
 	Theme             string                         `json:"theme,omitempty"`

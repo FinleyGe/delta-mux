@@ -112,3 +112,59 @@ func TestRunCompletionAndCompleteCommands(t *testing.T) {
 		t.Fatalf("__completeNoDesc merge = %q, want %q", noDesc, wantNoDesc)
 	}
 }
+
+func TestConfigShowReflectsMuxBackend(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	t.Setenv("DELTA_MUX_CONFIG", cfgPath)
+	t.Setenv("DELTA_MUX_DATA_DIR", t.TempDir())
+
+	// Default config shows zellij.
+	if err := config.WriteDefault(cfgPath, true); err != nil {
+		t.Fatal(err)
+	}
+	outZellij, err := captureStdout(t, func() error {
+		return run([]string{"config", "show"})
+	})
+	if err != nil {
+		t.Fatalf("config show (zellij) failed: %v", err)
+	}
+	if !strings.Contains(outZellij, "mux            : zellij") || !strings.Contains(outZellij, "zellij_session : delta-mux") {
+		t.Fatalf("unexpected zellij config show output:\n%s", outZellij)
+	}
+
+	// Switching config.toml to mux = "herdr" shows herdr_session and normalized popup hotkey.
+	cfg := config.DefaultConfig()
+	cfg.Mux = config.MuxHerdr
+	cfg.HerdrSession = "agents"
+	if err := config.SaveTo(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	outHerdr, err := captureStdout(t, func() error {
+		return run([]string{"config", "show"})
+	})
+	if err != nil {
+		t.Fatalf("config show (herdr) failed: %v", err)
+	}
+	if !strings.Contains(outHerdr, "mux            : herdr") ||
+		!strings.Contains(outHerdr, "herdr_session  : agents") ||
+		!strings.Contains(outHerdr, "ctrl+backslash") {
+		t.Fatalf("unexpected herdr config show output:\n%s", outHerdr)
+	}
+
+	// Switching config.toml to mux = "herdr-app" shows herdr_app_home and keys.json hint.
+	cfg.Mux = config.MuxHerdrApp
+	if err := config.SaveTo(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	outApp, err := captureStdout(t, func() error {
+		return run([]string{"config", "show"})
+	})
+	if err != nil {
+		t.Fatalf("config show (herdr-app) failed: %v", err)
+	}
+	if !strings.Contains(outApp, "mux            : herdr-app") ||
+		!strings.Contains(outApp, "herdr_app_home :") ||
+		!strings.Contains(outApp, "keys.json") {
+		t.Fatalf("unexpected herdr-app config show output:\n%s", outApp)
+	}
+}

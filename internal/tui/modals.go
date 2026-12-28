@@ -1410,16 +1410,38 @@ func renderHelpModal(snap daemon.StateSnapshot, maxW, maxH int) string {
 		{config.FormatKeys(kb.Quit), "Close TUI"},
 	}
 
-	zellijItems := []bindItem{
-		{"delta-mux", "Open TUI from any pane"},
-		{"Ctrl+g", "Toggle Zellij locked/normal mode"},
+	var muxSection string
+	switch snap.MuxName {
+	case "herdr":
+		herdrItems := []bindItem{
+			{"delta-mux", "Open TUI from any pane"},
+			{"prefix+q", "Detach Herdr (keep agents running)"},
+			{"prefix+b / g", "Toggle sidebar / goto picker"},
+		}
+		muxSection = renderSection("Herdr", herdrItems, 16) + "\n" +
+			styleMuted.Render("  1 worktree = 1 Herdr workspace (configure mux in config.toml)") + "\n" +
+			styleSubtle.Render("  (run 'delta-mux doctor' to inspect Herdr popup hotkey)")
+	case "herdr-app":
+		appItems := []bindItem{
+			{"delta-mux", "Open TUI from any terminal"},
+			{"Cmd+P / Cmd+B", "Quick picker / toggle sidebar"},
+			{"Cmd+D / Cmd+T", "Split pane / new tab in space"},
+		}
+		muxSection = renderSection("Herdr.app", appItems, 16) + "\n" +
+			styleMuted.Render("  1 worktree = 1 Herdr.app space (configure mux in config.toml)") + "\n" +
+			styleSubtle.Render("  (run 'delta-mux doctor' for ~/.config/herdr-app/keys.json tip)")
+	default:
+		zellijItems := []bindItem{
+			{"delta-mux", "Open TUI from any pane"},
+			{"Ctrl+g", "Toggle Zellij locked/normal mode"},
+		}
+		muxSection = renderSection("Zellij", zellijItems, 16) + "\n" +
+			styleMuted.Render(`  Tip: set default_mode "locked" in ~/.config/zellij/config.kdl`) + "\n" +
+			styleSubtle.Render("  (run 'delta-mux doctor' for optional KDL snippet)")
 	}
 
 	leftCol := renderSection("Worktree Actions", worktreeItems, 13)
-	rightCol := renderSection("Navigation & View", navItems, 16) + "\n\n" +
-		renderSection("Zellij", zellijItems, 16) + "\n" +
-		styleMuted.Render(`  Tip: set default_mode "locked" in ~/.config/zellij/config.kdl`) + "\n" +
-		styleSubtle.Render("  (run 'delta-mux doctor' for optional KDL snippet)")
+	rightCol := renderSection("Navigation & View", navItems, 16) + "\n\n" + muxSection
 
 	var body string
 	if maxW >= 96 {

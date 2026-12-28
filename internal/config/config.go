@@ -230,13 +230,22 @@ func PrimaryKey(keys []string) string {
 	return ""
 }
 
-// DefaultToggleTUIKey is the default Zellij hotkey injected via runtime overlay to toggle the floating TUI.
+// Supported multiplexer backend names.
+const (
+	MuxZellij   = "zellij"
+	MuxHerdr    = "herdr"
+	MuxHerdrApp = "herdr-app"
+)
+
+// DefaultToggleTUIKey is the default hotkey injected via runtime overlay to toggle the floating/popup TUI.
 const DefaultToggleTUIKey = `Ctrl \`
 
 // Config is the root configuration loaded from ~/.config/delta-mux/config.toml.
 type Config struct {
 	Mux               string                  `toml:"mux" json:"mux"`
 	ZellijSession     string                  `toml:"zellij_session" json:"zellij_session"`
+	HerdrSession      string                  `toml:"herdr_session,omitempty" json:"herdr_session,omitempty"`
+	HerdrAppHome      string                  `toml:"herdr_app_home,omitempty" json:"herdr_app_home,omitempty"`
 	ToggleTUIKey      string                  `toml:"toggle_tui_key" json:"toggle_tui_key"`
 	DefaultPreset     string                  `toml:"default_preset" json:"default_preset"`
 	DefaultVisibility string                  `toml:"default_visibility" json:"default_visibility"`
@@ -246,6 +255,46 @@ type Config struct {
 	Repos             []RepoConfig            `toml:"repos" json:"repos"`
 	Presets           map[string]PresetConfig `toml:"presets" json:"presets"`
 	Keybindings       KeybindingsConfig       `toml:"keybindings" json:"keybindings"`
+}
+
+// EffectiveMux returns the normalized multiplexer backend name ("zellij" by default).
+func (c Config) EffectiveMux() string {
+	m := strings.ToLower(strings.TrimSpace(c.Mux))
+	if m == "" {
+		return MuxZellij
+	}
+	return m
+}
+
+// EffectiveHerdrSession returns the configured Herdr session name, defaulting to "delta-mux".
+func (c Config) EffectiveHerdrSession() string {
+	if s := strings.TrimSpace(c.HerdrSession); s != "" {
+		return s
+	}
+	return "delta-mux"
+}
+
+// EffectiveHerdrAppHome returns the configured HERDR_APP_HOME override (expanded), or "" for default.
+func (c Config) EffectiveHerdrAppHome() string {
+	if p := strings.TrimSpace(c.HerdrAppHome); p != "" {
+		return ExpandHome(p)
+	}
+	return ""
+}
+
+// EffectiveMuxSession returns the active session/home identifier for the selected multiplexer backend.
+func (c Config) EffectiveMuxSession() string {
+	switch c.EffectiveMux() {
+	case MuxHerdr:
+		return c.EffectiveHerdrSession()
+	case MuxHerdrApp:
+		return c.EffectiveHerdrAppHome()
+	default:
+		if s := strings.TrimSpace(c.ZellijSession); s != "" {
+			return s
+		}
+		return "delta-mux"
+	}
 }
 
 // EffectiveToggleTUIKey returns the normalized Zellij floating TUI hotkey,
@@ -376,10 +425,16 @@ func LoadFrom(path string) (Config, error) {
 	}
 
 	if strings.TrimSpace(fileCfg.Mux) != "" {
-		cfg.Mux = strings.TrimSpace(fileCfg.Mux)
+		cfg.Mux = strings.ToLower(strings.TrimSpace(fileCfg.Mux))
 	}
 	if strings.TrimSpace(fileCfg.ZellijSession) != "" {
 		cfg.ZellijSession = strings.TrimSpace(fileCfg.ZellijSession)
+	}
+	if strings.TrimSpace(fileCfg.HerdrSession) != "" {
+		cfg.HerdrSession = strings.TrimSpace(fileCfg.HerdrSession)
+	}
+	if strings.TrimSpace(fileCfg.HerdrAppHome) != "" {
+		cfg.HerdrAppHome = ExpandHome(fileCfg.HerdrAppHome)
 	}
 	if md.IsDefined("toggle_tui_key") {
 		cfg.ToggleTUIKey = strings.TrimSpace(fileCfg.ToggleTUIKey)
@@ -553,9 +608,11 @@ func (c Config) ResolvePreset(repoPath, presetName string) (string, PresetConfig
 // DefaultTOML returns a documented starter config.toml.
 func DefaultTOML() string {
 	return `# delta-mux configuration
-mux = "zellij"
+mux = "zellij" # "zellij" | "herdr" | "herdr-app"
 zellij_session = "delta-mux"
-toggle_tui_key = "Ctrl \\" # Zellij floating TUI hotkey (set "" to disable auto-injection)
+# herdr_session = "delta-mux" # Herdr TUI session when mux = "herdr" (use "default" for Herdr's default session)
+# herdr_app_home = "~/.config/herdr-app" # Optional HERDR_APP_HOME override when mux = "herdr-app"
+toggle_tui_key = "Ctrl \\" # Floating/popup TUI hotkey for Zellij or Herdr TUI (set "" to disable auto-injection)
 default_preset = "agy"
 default_visibility = "private"
 resume_policy = "ask" # "ask" | "last" | "new"
@@ -646,14 +703,21 @@ func Save(cfg Config) error {
 // SaveTo validates and atomically persists cfg to the given TOML path.
 func SaveTo(path string, cfg Config) error {
 	path = ExpandHome(path)
-	cfg.Mux = strings.TrimSpace(cfg.Mux)
+	cfg.Mux = strings.ToLower(strings.TrimSpace(cfg.Mux))
 	if cfg.Mux == "" {
-		cfg.Mux = "zellij"
+		cfg.Mux = MuxZellij
+	}
+	switch cfg.Mux {
+	case MuxZellij, MuxHerdr, MuxHerdrApp:
+	default:
+		return fmt.Errorf("invalid mux %q (must be %s, %s, or %s)", cfg.Mux, MuxZellij, MuxHerdr, MuxHerdrApp)
 	}
 	cfg.ZellijSession = strings.TrimSpace(cfg.ZellijSession)
 	if cfg.ZellijSession == "" {
 		cfg.ZellijSession = "delta-mux"
 	}
+	cfg.HerdrSession = strings.TrimSpace(cfg.HerdrSession)
+	cfg.HerdrAppHome = strings.TrimSpace(cfg.HerdrAppHome)
 	cfg.ToggleTUIKey = strings.TrimSpace(cfg.ToggleTUIKey)
 	if strings.ContainsAny(cfg.ToggleTUIKey, "\r\n") {
 		return fmt.Errorf("invalid toggle_tui_key: must not contain newlines")

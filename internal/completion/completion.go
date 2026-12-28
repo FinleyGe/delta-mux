@@ -126,7 +126,7 @@ type cmdSpec struct {
 }
 
 var rootCommands = []cmdSpec{
-	{name: "up", description: "Start or attach Zellij session (or open TUI inside Zellij)"},
+	{name: "up", description: "Start or attach mux session (or open TUI inside Zellij/Herdr/Herdr.app)"},
 	{
 		name:        "tui",
 		description: "Open Bubbletea worktree manager TUI",
@@ -144,7 +144,7 @@ var rootCommands = []cmdSpec{
 			{name: "tag", argKind: argTag, description: "Tag or group (e.g. Feat, Perf)"},
 			{name: "preset", argKind: argPreset, description: "Startup preset"},
 			{name: "rev", argKind: argFreeText, description: "Base git revision (defaults to HEAD)"},
-			{name: "no-tab", argKind: argBool, description: "Do not open a Zellij tab"},
+			{name: "no-tab", argKind: argBool, description: "Do not open a multiplexer tab/workspace"},
 		},
 	},
 	{
@@ -157,7 +157,7 @@ var rootCommands = []cmdSpec{
 			{name: "tag", argKind: argTag, description: "Optional tag (inherits parent by default)"},
 			{name: "prompt", argKind: argFreeText, description: "Subtask handoff prompt"},
 			{name: "preset", argKind: argPreset, description: "Startup preset"},
-			{name: "no-tab", argKind: argBool, description: "Do not open a Zellij tab"},
+			{name: "no-tab", argKind: argBool, description: "Do not open a multiplexer tab/workspace"},
 		},
 	},
 	{
@@ -212,7 +212,7 @@ var rootCommands = []cmdSpec{
 			{name: "name", argKind: argFreeText, description: "Display name"},
 			{name: "tag", argKind: argTag, description: "Optional tag"},
 			{name: "preset", argKind: argPreset, description: "Startup preset"},
-			{name: "no-tab", argKind: argBool, description: "Do not open a Zellij tab"},
+			{name: "no-tab", argKind: argBool, description: "Do not open a multiplexer tab/workspace"},
 		},
 	},
 	{
@@ -229,7 +229,7 @@ var rootCommands = []cmdSpec{
 	{name: "session", description: "List, record, or pick resumable agent sessions"},
 	{name: "config", description: "Inspect, edit, or initialize configuration"},
 	{name: "completion", description: "Generate shell completion script"},
-	{name: "doctor", description: "Check delta, zellij, config, and daemon health"},
+	{name: "doctor", description: "Check delta, mux (zellij/herdr/herdr-app), config, and daemon health"},
 	{name: "version", description: "Show version"},
 	{name: "help", description: "Show CLI usage help"},
 }

@@ -95,10 +95,10 @@ func run(args []string) error {
 }
 
 func printUsage() {
-	fmt.Print(`delta-mux — Delta worktree manager & Zellij multiplexer
+	fmt.Print(`delta-mux — Delta worktree manager & terminal multiplexer (Zellij / Herdr / Herdr.app)
 
 Usage:
-  delta-mux                        Start/attach Zellij session (or open TUI if already inside Zellij)
+  delta-mux                        Start/attach mux session (or open TUI inside Zellij/Herdr/Herdr.app)
   delta-mux up                     Same as bare delta-mux
   delta-mux tui [--close-on-select] Open Bubbletea worktree manager TUI
   delta-mux daemon                 Run foreground worktree mount supervisor daemon
@@ -111,7 +111,7 @@ Worktree commands (every item = 1 isolated Delta thread with 1+ attached repos):
   delta-mux ls [--all] [--json]
   delta-mux diff <target>
   delta-mux merge <target>
-  delta-mux unmount <target>       Close tab & stop local mount (keeps Delta thread active)
+  delta-mux unmount <target>       Close tab/workspace/space & stop local mount (keeps Delta thread active)
   delta-mux archive <target>       Archive & unmount (never deletes history)
   delta-mux unarchive <target>     Restore archived worktree & remount
   delta-mux open <target>          Open worktree thread in Delta Desktop
@@ -128,7 +128,7 @@ Utility commands:
   delta-mux config init [--force]  Write starter config.toml
   delta-mux config path            Show config and data directory paths
   delta-mux completion <zsh|bash|fish> Generate shell completion script
-  delta-mux doctor                 Check delta, zellij, config, and daemon health
+  delta-mux doctor                 Check delta, mux (zellij/herdr/herdr-app), config, and daemon health
   delta-mux version                Show version
 `)
 }
@@ -170,17 +170,37 @@ func cmdUp(args []string) error {
 		return err
 	}
 
-	// If already inside a Zellij session, open the TUI directly instead of nesting Zellij.
-	if os.Getenv("ZELLIJ") != "" {
-		return tui.Run(tui.Options{Client: client, DataDir: config.DataDir(), Theme: cfg.Theme})
+	// If already inside a Zellij or Herdr session, open the TUI directly instead of nesting.
+	if mux.ActiveBackendFromEnv() != "" {
+		currentNodeID, currentTabID, currentTabName := detectCurrentTabForTUI(context.Background(), cfg)
+		return tui.Run(tui.Options{
+			Client:         client,
+			DataDir:        config.DataDir(),
+			Theme:          cfg.Theme,
+			CurrentNodeID:  currentNodeID,
+			CurrentTabID:   currentTabID,
+			CurrentTabName: currentTabName,
+		})
 	}
 
-	drv := mux.NewZellijDriver("", cfg.ZellijSession, store.LauncherDir(config.DataDir()))
+	backend := cfg.EffectiveMux()
+	sessionName := cfg.EffectiveMuxSession()
+	drv, err := mux.NewDriver(backend, sessionName, store.LauncherDir(config.DataDir()))
+	if err != nil {
+		return err
+	}
 	toggleKey := cfg.EffectiveToggleTUIKey()
+	runtimeCfgPath := ""
+	switch backend {
+	case config.MuxHerdr:
+		runtimeCfgPath = store.HerdrRuntimeConfigPath(config.DataDir())
+	case config.MuxZellij:
+		runtimeCfgPath = store.ZellijRuntimeConfigPath(config.DataDir())
+	}
 	attachCmd, err := drv.AttachCommandWithOptions(mux.AttachOptions{
 		ToggleTUIKey:      toggleKey,
 		DeltaMuxBin:       selfExecutable(),
-		RuntimeConfigPath: store.ZellijRuntimeConfigPath(config.DataDir()),
+		RuntimeConfigPath: runtimeCfgPath,
 	})
 	if err != nil {
 		return err
@@ -188,10 +208,25 @@ func cmdUp(args []string) error {
 	attachCmd.Stdin = os.Stdin
 	attachCmd.Stdout = os.Stdout
 	attachCmd.Stderr = os.Stderr
-	if toggleKey != "" {
-		fmt.Fprintf(os.Stderr, "Attaching Zellij session %q (press %s to toggle floating TUI, or run `delta-mux` in any pane)...\n", cfg.ZellijSession, toggleKey)
-	} else {
-		fmt.Fprintf(os.Stderr, "Attaching Zellij session %q (run `delta-mux` in any pane to open the TUI; run `delta-mux doctor` for optional Zellij locked-mode tips)...\n", cfg.ZellijSession)
+	switch backend {
+	case config.MuxHerdr:
+		if toggleKey != "" {
+			if hk, kErr := mux.NormalizeHerdrKey(toggleKey); kErr == nil && hk != "" {
+				fmt.Fprintf(os.Stderr, "Attaching Herdr session %q (press %s to toggle popup TUI, or run `delta-mux` in any pane)...\n", sessionName, hk)
+			} else {
+				fmt.Fprintf(os.Stderr, "Attaching Herdr session %q (press %s to toggle popup TUI, or run `delta-mux` in any pane)...\n", sessionName, toggleKey)
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "Attaching Herdr session %q (run `delta-mux` in any pane to open the TUI)...\n", sessionName)
+		}
+	case config.MuxHerdrApp:
+		fmt.Fprintf(os.Stderr, "Opening Herdr.app window (run `delta-mux` in any terminal to open the TUI; run `delta-mux doctor` for keys.json hotkey tip)...\n")
+	default:
+		if toggleKey != "" {
+			fmt.Fprintf(os.Stderr, "Attaching Zellij session %q (press %s to toggle floating TUI, or run `delta-mux` in any pane)...\n", sessionName, toggleKey)
+		} else {
+			fmt.Fprintf(os.Stderr, "Attaching Zellij session %q (run `delta-mux` in any pane to open the TUI; run `delta-mux doctor` for optional Zellij locked-mode tips)...\n", sessionName)
+		}
 	}
 	return attachCmd.Run()
 }
@@ -211,9 +246,14 @@ func cmdTUI(args []string) error {
 		return err
 	}
 
+	activeBackend := mux.ActiveBackendFromEnv()
+	inHerdr := activeBackend == mux.BackendHerdr
+	inHerdrApp := activeBackend == mux.BackendHerdrApp
+	useZellijGuard := *closeOnSelect && !inHerdr && !inHerdrApp && (activeBackend == mux.BackendZellij || strings.TrimSpace(os.Getenv("ZELLIJ_PANE_ID")) != "" || cfg.EffectiveMux() == config.MuxZellij)
+
 	var guard *tui.FloatingGuard
 	closeSelf := false
-	if *closeOnSelect {
+	if useZellijGuard {
 		session := strings.TrimSpace(os.Getenv("ZELLIJ_SESSION_NAME"))
 		if session == "" {
 			session = cfg.ZellijSession
@@ -253,11 +293,18 @@ func cmdTUI(args []string) error {
 		return err
 	}
 
-	currentNodeID, currentTabID, currentTabName := detectCurrentTabForTUI(sigCtx, cfg.ZellijSession)
+	currentNodeID, currentTabID, currentTabName := detectCurrentTabForTUI(sigCtx, cfg)
+	toggleQuitKey := ""
+	if *closeOnSelect && inHerdr {
+		// Herdr popups capture all terminal input; binding toggle_tui_key to quit makes
+		// pressing the same hotkey a second time toggle-close the popup cleanly.
+		toggleQuitKey = cfg.EffectiveToggleTUIKey()
+	}
 	err = tui.Run(tui.Options{
 		Client:         client,
 		DataDir:        config.DataDir(),
 		CloseOnSelect:  *closeOnSelect,
+		ToggleTUIKey:   toggleQuitKey,
 		Theme:          cfg.Theme,
 		Context:        sigCtx,
 		CurrentNodeID:  currentNodeID,
@@ -287,8 +334,13 @@ func cmdDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
-	drv := mux.NewZellijDriver("", cfg.ZellijSession, store.LauncherDir(config.DataDir()))
+	launcherDir := store.LauncherDir(config.DataDir())
+	drv, err := mux.NewDriver(cfg.EffectiveMux(), cfg.EffectiveMuxSession(), launcherDir)
+	if err != nil {
+		return err
+	}
 	srv := daemon.NewServer(version, st, cfg, deltaClient, drv)
+	srv.EnableConfigMuxReload(launcherDir)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -316,7 +368,7 @@ func cmdNew(args []string) error {
 	tag := fs.String("tag", "", "optional tag/group (e.g. Feat, Perf)")
 	preset := fs.String("preset", "", "startup preset (e.g. agy, claude, codex, omp, shell)")
 	rev := fs.String("rev", "", "optional git revision for primary repo (defaults to HEAD)")
-	noTab := fs.Bool("no-tab", false, "do not open a Zellij tab")
+	noTab := fs.Bool("no-tab", false, "do not open a multiplexer tab/workspace")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -451,39 +503,67 @@ func resolveTargetArg(args []string) (target string, rest []string, ok bool) {
 	return args[0], args[1:], true
 }
 
-func detectCurrentTabForTUI(ctx context.Context, defaultSession string) (nodeID, tabID, tabName string) {
+func detectCurrentTabForTUI(ctx context.Context, cfg config.Config) (nodeID, tabID, tabName string) {
 	if cur := currentTabTarget(); cur != "" {
 		return cur, "", ""
 	}
-	rawPaneID := strings.TrimSpace(os.Getenv("ZELLIJ_PANE_ID"))
-	if rawPaneID == "" {
-		return "", "", ""
+	if wsID := strings.TrimSpace(os.Getenv("HERDR_ACTIVE_WORKSPACE_ID")); wsID != "" {
+		return "", wsID, lookupHerdrWorkspaceLabel(ctx, cfg, wsID)
 	}
-	paneID, ok := mux.ParsePaneID(rawPaneID)
-	if !ok {
-		return "", "", ""
+	if wsID := strings.TrimSpace(os.Getenv("HERDR_WORKSPACE_ID")); wsID != "" {
+		return "", wsID, lookupHerdrWorkspaceLabel(ctx, cfg, wsID)
 	}
-	session := strings.TrimSpace(os.Getenv("ZELLIJ_SESSION_NAME"))
-	if session == "" {
-		session = defaultSession
-	}
-	drv := mux.NewZellijDriver("", session, store.LauncherDir(config.DataDir()))
-	pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-	panes, err := drv.ListPanes(pCtx)
-	if err != nil {
-		return "", "", ""
-	}
-	for _, p := range panes {
-		if p.ID == paneID && !p.IsPlugin {
-			tid := ""
-			if p.TabID >= 0 {
-				tid = fmt.Sprintf("%d", p.TabID)
+	if rawPaneID := strings.TrimSpace(os.Getenv("ZELLIJ_PANE_ID")); rawPaneID != "" {
+		paneID, ok := mux.ParsePaneID(rawPaneID)
+		if !ok {
+			return "", "", ""
+		}
+		session := strings.TrimSpace(os.Getenv("ZELLIJ_SESSION_NAME"))
+		if session == "" {
+			session = cfg.ZellijSession
+		}
+		drv := mux.NewZellijDriver("", session, store.LauncherDir(config.DataDir()))
+		pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		defer cancel()
+		panes, err := drv.ListPanes(pCtx)
+		if err != nil {
+			return "", "", ""
+		}
+		for _, p := range panes {
+			if p.ID == paneID && !p.IsPlugin {
+				tid := ""
+				if p.TabID >= 0 {
+					tid = fmt.Sprintf("%d", p.TabID)
+				}
+				return "", tid, strings.TrimSpace(p.TabName)
 			}
-			return "", tid, strings.TrimSpace(p.TabName)
+		}
+		return "", "", ""
+	}
+	if termID := strings.TrimSpace(os.Getenv("HC_TERMINAL_ID")); termID != "" {
+		drv := mux.NewHerdrAppDriver("", cfg.EffectiveHerdrAppHome(), store.LauncherDir(config.DataDir()))
+		pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		defer cancel()
+		if spaceID, spaceName, ok := drv.SpaceForTerminal(pCtx, termID); ok {
+			return "", spaceID, spaceName
 		}
 	}
 	return "", "", ""
+}
+
+func lookupHerdrWorkspaceLabel(ctx context.Context, cfg config.Config, wsID string) string {
+	session := strings.TrimSpace(os.Getenv("HERDR_SESSION"))
+	if session == "" {
+		session = cfg.EffectiveHerdrSession()
+	}
+	drv := mux.NewHerdrDriver("", session, store.LauncherDir(config.DataDir()))
+	pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	lbl, err := drv.WorkspaceLabelByID(pCtx, wsID)
+	if err != nil {
+		return ""
+	}
+	return lbl
 }
 
 func cmdFork(args []string) error {
@@ -496,7 +576,7 @@ func cmdFork(args []string) error {
 	tag := fs.String("tag", "", "optional tag (inherits parent by default)")
 	prompt := fs.String("prompt", "", "subtask handoff prompt written into handoff.md")
 	preset := fs.String("preset", "", "startup preset")
-	noTab := fs.Bool("no-tab", false, "do not open a Zellij tab")
+	noTab := fs.Bool("no-tab", false, "do not open a multiplexer tab/workspace")
 	if err := fs.Parse(rest); err != nil {
 		return err
 	}
@@ -803,7 +883,7 @@ func cmdAdopt(args []string) error {
 	name := fs.String("name", "", "display name")
 	tag := fs.String("tag", "", "optional tag")
 	preset := fs.String("preset", "", "startup preset")
-	noTab := fs.Bool("no-tab", false, "do not open a Zellij tab")
+	noTab := fs.Bool("no-tab", false, "do not open a multiplexer tab/workspace")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -844,12 +924,33 @@ func cmdConfig(args []string) error {
 			theme = "auto"
 		}
 		fmt.Printf("config.toml    : %s\n", config.ConfigPath())
+		fmt.Printf("mux            : %s\n", cfg.EffectiveMux())
+		switch cfg.EffectiveMux() {
+		case config.MuxHerdr:
+			fmt.Printf("herdr_session  : %s\n", cfg.EffectiveHerdrSession())
+		case config.MuxHerdrApp:
+			fmt.Printf("herdr_app_home : %s\n", mux.HerdrAppHomeDir(cfg.EffectiveHerdrAppHome()))
+		default:
+			fmt.Printf("zellij_session : %s\n", cfg.ZellijSession)
+		}
 		fmt.Printf("default_preset : %s\n", cfg.DefaultPreset)
 		fmt.Printf("resume_policy  : %s\n", cfg.EffectiveResumePolicy())
 		fmt.Printf("theme          : %s\n", theme)
-		fmt.Printf("zellij_session : %s\n", cfg.ZellijSession)
 		if tk := cfg.EffectiveToggleTUIKey(); tk != "" {
-			fmt.Printf("toggle_tui_key : %s (auto-injected into Zellij on startup)\n\n", tk)
+			switch cfg.EffectiveMux() {
+			case config.MuxHerdr:
+				hk, _ := mux.NormalizeHerdrKey(tk)
+				if hk != "" && hk != tk {
+					fmt.Printf("toggle_tui_key : %s -> %s (auto-injected into Herdr popup on startup)\n\n", tk, hk)
+				} else {
+					fmt.Printf("toggle_tui_key : %s (auto-injected into Herdr popup on startup)\n\n", tk)
+				}
+			case config.MuxHerdrApp:
+				ak, _ := mux.NormalizeHerdrAppKey(tk)
+				fmt.Printf("toggle_tui_key : %s (for ~/.config/herdr-app/keys.json: %s; see `delta-mux doctor`)\n\n", tk, ak)
+			default:
+				fmt.Printf("toggle_tui_key : %s (auto-injected into Zellij on startup)\n\n", tk)
+			}
 		} else {
 			fmt.Printf("toggle_tui_key : (disabled)\n\n")
 		}
@@ -903,7 +1004,14 @@ func cmdConfig(args []string) error {
 		} {
 			fmt.Printf("  %-15s %s\n", row.name, config.FormatKeys(row.keys))
 		}
-		fmt.Println("\nZellij: preserves your native Zellij config & keybindings; auto-injects toggle_tui_key via runtime overlay on startup (set toggle_tui_key = \"\" to disable).")
+		switch cfg.EffectiveMux() {
+		case config.MuxHerdr:
+			fmt.Println("\nHerdr: 1 worktree = 1 Herdr workspace; preserves your native ~/.config/herdr/config.toml and auto-injects a popup toggle_tui_key via HERDR_CONFIG_PATH on startup (set toggle_tui_key = \"\" to disable).")
+		case config.MuxHerdrApp:
+			fmt.Println("\nHerdr.app: 1 worktree = 1 Herdr.app space; talks to the open Herdr desktop window over herdr-app.sock (run `delta-mux doctor` for optional keys.json hotkey snippet).")
+		default:
+			fmt.Println("\nZellij: preserves your native Zellij config & keybindings; auto-injects toggle_tui_key via runtime overlay on startup (set toggle_tui_key = \"\" to disable).")
+		}
 		return nil
 	}
 	if args[0] == "edit" {
@@ -1005,12 +1113,20 @@ func cmdDoctor(args []string) error {
 		}
 	}
 
-	// 3. Zellij
-	drv := mux.NewZellijDriver("", cfg.ZellijSession, store.LauncherDir(config.DataDir()))
-	if ver, err := drv.Version(ctx); err != nil {
-		check("zellij", false, err.Error())
+	// 3. Multiplexer backend (Zellij, Herdr TUI, or Herdr.app)
+	backend := cfg.EffectiveMux()
+	sessionName := cfg.EffectiveMuxSession()
+	drv, drvErr := mux.NewDriver(backend, sessionName, store.LauncherDir(config.DataDir()))
+	if drvErr != nil {
+		check("mux backend", false, drvErr.Error())
+	} else if ver, err := drv.Version(ctx); err != nil {
+		check(backend, false, err.Error())
 	} else {
-		check("zellij", true, fmt.Sprintf("%s (%s)", ver, drv.BinPath))
+		detail := fmt.Sprintf("%s (%s, session=%s)", ver, drv.BinaryPath(), sessionName)
+		if backend == config.MuxHerdrApp {
+			detail = fmt.Sprintf("%s (%s, home=%s)", ver, drv.BinaryPath(), mux.HerdrAppHomeDir(cfg.EffectiveHerdrAppHome()))
+		}
+		check(backend, true, detail)
 	}
 
 	// 4. Daemon health
@@ -1023,32 +1139,64 @@ func cmdDoctor(args []string) error {
 		check("mount daemon", true, fmt.Sprintf("pid=%d api=v%d active_mounts=%d sock=%s", hr.PID, hr.APIVersion, hr.Mounts, store.SocketPath(config.DataDir())))
 	}
 
-	// 5. Floating TUI hotkey status + optional Zellij locked-mode hint
-	nativeCfgPath, nativeCfgContent, nativeFound := mux.FindNativeZellijConfig()
+	// 5. Floating/popup TUI hotkey status + backend-specific tips
 	toggleKey := cfg.EffectiveToggleTUIKey()
-	switch {
-	case nativeFound && mux.HasDeltaMuxKeybind(nativeCfgContent):
-		fmt.Printf("  ✓ %-16s custom binding detected in %s (auto-injection skipped)\n", "floating hotkey", nativeCfgPath)
-	case toggleKey != "":
-		fmt.Printf("  ✓ %-16s %s (auto-injected via runtime overlay on startup; native Zellij keybinds untouched)\n", "floating hotkey", toggleKey)
-	default:
-		fmt.Printf("  i %-16s auto-injection disabled (toggle_tui_key = \"\")\n", "floating hotkey")
-	}
+	switch backend {
+	case config.MuxHerdr:
+		runtimePath := store.HerdrRuntimeConfigPath(config.DataDir())
+		nativeCfgPath, nativeCfgContent, nativeFound := mux.FindNativeHerdrConfig(runtimePath)
+		switch {
+		case nativeFound && mux.HasDeltaMuxHerdrKeybind(nativeCfgContent):
+			fmt.Printf("  ✓ %-16s custom binding detected in %s (auto-injection skipped)\n", "popup hotkey", nativeCfgPath)
+		case toggleKey != "":
+			hk, kErr := mux.NormalizeHerdrKey(toggleKey)
+			if kErr != nil {
+				check("popup hotkey", false, kErr.Error())
+			} else {
+				fmt.Printf("  ✓ %-16s %s (auto-injected as Herdr popup via HERDR_CONFIG_PATH; native config.toml untouched)\n", "popup hotkey", hk)
+			}
+		default:
+			fmt.Printf("  i %-16s auto-injection disabled (toggle_tui_key = \"\")\n", "popup hotkey")
+		}
+		fmt.Printf("  i %-16s 1 worktree = 1 Herdr workspace (socket: %s)\n", "herdr mode", mux.HerdrSocketPath(sessionName))
 
-	if nativeFound && mux.HasLockedDefaultMode(nativeCfgContent) {
-		fmt.Printf("  ✓ %-16s default_mode \"locked\" detected (%s)\n", "zellij mode", nativeCfgPath)
-	} else {
-		targetHint := "~/.config/zellij/config.kdl"
-		if nativeCfgPath != "" {
-			targetHint = nativeCfgPath
+	case config.MuxHerdrApp:
+		appHome := cfg.EffectiveHerdrAppHome()
+		keysPath, keysContent, keysFound := mux.FindNativeHerdrAppKeys(appHome)
+		if keysFound && mux.HasDeltaMuxHerdrAppKeybind(keysContent) {
+			fmt.Printf("  ✓ %-16s delta-mux binding detected in %s\n", "app hotkey", keysPath)
+		} else {
+			fmt.Printf("  i %-16s Herdr.app keeps %s untouched. Optional global shortcut snippet:\n", "app hotkey", keysPath)
+			fmt.Printf("      %s\n", mux.RecommendedHerdrAppKeybindSnippet(toggleKey, selfExecutable()))
 		}
-		fmt.Printf("  i %-16s delta-mux preserves all native Zellij keybindings.\n", "zellij tip")
-		fmt.Printf("    %-16s To avoid Ctrl+p/o/b/t conflicts with coding agents, consider adding `default_mode \"locked\"`\n", "")
-		fmt.Printf("    %-16s to %s (press Ctrl+g anytime to toggle locked/normal mode):\n\n", "", targetHint)
-		for _, line := range strings.Split(strings.TrimRight(mux.RecommendedZellijLockedConfig(), "\n"), "\n") {
-			fmt.Printf("      %s\n", line)
+		fmt.Printf("  i %-16s 1 worktree = 1 Herdr.app space (socket: %s)\n", "herdr-app mode", mux.HerdrAppSocketPath(appHome))
+
+	default:
+		nativeCfgPath, nativeCfgContent, nativeFound := mux.FindNativeZellijConfig()
+		switch {
+		case nativeFound && mux.HasDeltaMuxKeybind(nativeCfgContent):
+			fmt.Printf("  ✓ %-16s custom binding detected in %s (auto-injection skipped)\n", "floating hotkey", nativeCfgPath)
+		case toggleKey != "":
+			fmt.Printf("  ✓ %-16s %s (auto-injected via runtime overlay on startup; native Zellij keybinds untouched)\n", "floating hotkey", toggleKey)
+		default:
+			fmt.Printf("  i %-16s auto-injection disabled (toggle_tui_key = \"\")\n", "floating hotkey")
 		}
-		fmt.Println()
+
+		if nativeFound && mux.HasLockedDefaultMode(nativeCfgContent) {
+			fmt.Printf("  ✓ %-16s default_mode \"locked\" detected (%s)\n", "zellij mode", nativeCfgPath)
+		} else {
+			targetHint := "~/.config/zellij/config.kdl"
+			if nativeCfgPath != "" {
+				targetHint = nativeCfgPath
+			}
+			fmt.Printf("  i %-16s delta-mux preserves all native Zellij keybindings.\n", "zellij tip")
+			fmt.Printf("    %-16s To avoid Ctrl+p/o/b/t conflicts with coding agents, consider adding `default_mode \"locked\"`\n", "")
+			fmt.Printf("    %-16s to %s (press Ctrl+g anytime to toggle locked/normal mode):\n\n", "", targetHint)
+			for _, line := range strings.Split(strings.TrimRight(mux.RecommendedZellijLockedConfig(), "\n"), "\n") {
+				fmt.Printf("      %s\n", line)
+			}
+			fmt.Println()
+		}
 	}
 
 	if !okAll {

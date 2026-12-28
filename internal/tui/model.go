@@ -18,6 +18,7 @@ import (
 
 	"github.com/FinleyGe/delta-mux/internal/config"
 	"github.com/FinleyGe/delta-mux/internal/daemon"
+	"github.com/FinleyGe/delta-mux/internal/mux"
 )
 
 // Options configures the Bubbletea TUI.
@@ -25,6 +26,7 @@ type Options struct {
 	Client         *daemon.IPCClient
 	DataDir        string
 	CloseOnSelect  bool
+	ToggleTUIKey   string
 	Theme          string
 	Context        context.Context
 	CurrentNodeID  string
@@ -38,6 +40,7 @@ type Model struct {
 	dataDir        string
 	prefs          tuiPrefs
 	closeOnSelect  bool
+	toggleTUIKey   string
 	initialNodeID  string
 	initialTabID   string
 	initialTabName string
@@ -156,6 +159,7 @@ func New(opts Options) Model {
 		dataDir:        opts.DataDir,
 		prefs:          prefs,
 		closeOnSelect:  opts.CloseOnSelect,
+		toggleTUIKey:   strings.TrimSpace(opts.ToggleTUIKey),
 		initialNodeID:  strings.TrimSpace(opts.CurrentNodeID),
 		initialTabID:   strings.TrimSpace(opts.CurrentTabID),
 		initialTabName: strings.TrimSpace(opts.CurrentTabName),
@@ -548,6 +552,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
+			return m, tea.Quit
+		}
+		if m.toggleTUIKey != "" && mux.MatchToggleKey(msg.String(), m.toggleTUIKey) {
 			return m, tea.Quit
 		}
 		if m.busy {
@@ -1622,27 +1629,47 @@ func (m Model) View() string {
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.resumeModal.view())
 
 	case modalUnmountConfirm:
+		muxUnit := "Zellij tab"
+		switch m.state.MuxName {
+		case mux.BackendHerdr:
+			muxUnit = "Herdr workspace"
+		case mux.BackendHerdrApp:
+			muxUnit = "Herdr.app space"
+		}
 		body := styleModalTitle.Render("Unmount Worktree") + "\n\n" +
 			fmt.Sprintf("Unmount %q (%s)?\n\n", m.targetNode.Node.Name, m.targetNode.Node.RepoName) +
-			styleMuted.Render("• Closes its Zellij tab (if open) and stops delta thread mount\n• Pending local edits are flushed to Delta before unmounting\n• Does NOT archive the Delta thread — press Enter anytime to remount") + "\n\n" +
+			styleMuted.Render(fmt.Sprintf("• Closes its %s (if open) and stops delta thread mount\n• Pending local edits are flushed to Delta before unmounting\n• Does NOT archive the Delta thread — press Enter anytime to remount", muxUnit)) + "\n\n" +
 			styleKeyHint.Render("y / Enter") + styleKeyDesc.Render(" unmount   ") +
 			styleKeyHint.Render("n / Esc") + styleKeyDesc.Render(" cancel")
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, styleModal.Render(body))
 	case modalArchiveConfirm:
+		muxUnit := "Zellij tab"
+		childUnit := "tab"
+		childUnits := "tabs"
+		switch m.state.MuxName {
+		case mux.BackendHerdr:
+			muxUnit = "Herdr workspace"
+			childUnit = "workspace"
+			childUnits = "workspaces"
+		case mux.BackendHerdrApp:
+			muxUnit = "Herdr.app space"
+			childUnit = "space"
+			childUnits = "spaces"
+		}
 		childCount := activeDescendantCount(m.state.Nodes, m.targetNode.Node.ID)
 		promptLine := fmt.Sprintf("Archive %q (%s)?", m.targetNode.Node.Name, m.targetNode.Node.RepoName)
 		extraNote := ""
 		if childCount == 1 {
 			promptLine = fmt.Sprintf("Archive %q (%s) and 1 child worktree?", m.targetNode.Node.Name, m.targetNode.Node.RepoName)
-			extraNote = "\n• Also closes tab, unmounts, and archives 1 active child worktree"
+			extraNote = fmt.Sprintf("\n• Also closes %s, unmounts, and archives 1 active child worktree", childUnit)
 		} else if childCount > 1 {
 			promptLine = fmt.Sprintf("Archive %q (%s) and %d child worktrees?", m.targetNode.Node.Name, m.targetNode.Node.RepoName, childCount)
-			extraNote = fmt.Sprintf("\n• Also closes tabs, unmounts, and archives %d active child worktrees", childCount)
+			extraNote = fmt.Sprintf("\n• Also closes %s, unmounts, and archives %d active child worktrees", childUnits, childCount)
 		}
 		kb := m.keybindings()
 		body := styleModalTitle.Render("Archive & Unmount Worktree") + "\n\n" +
 			promptLine + "\n\n" +
-			styleMuted.Render(fmt.Sprintf("• Closes its Zellij tab and unmounts local checkout\n• Archives its Delta thread (worktree history is NEVER deleted)%s\n• Press '%s' + '%s' anytime to restore", extraNote, config.PrimaryKey(kb.ShowArchived), config.PrimaryKey(kb.Archive))) + "\n\n" +
+			styleMuted.Render(fmt.Sprintf("• Closes its %s and unmounts local checkout\n• Archives its Delta thread (worktree history is NEVER deleted)%s\n• Press '%s' + '%s' anytime to restore", muxUnit, extraNote, config.PrimaryKey(kb.ShowArchived), config.PrimaryKey(kb.Archive))) + "\n\n" +
 			styleKeyHint.Render("y / Enter") + styleKeyDesc.Render(" archive   ") +
 			styleKeyHint.Render("n / Esc") + styleKeyDesc.Render(" cancel")
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, styleModal.Render(body))
@@ -2011,9 +2038,23 @@ func (m Model) renderDetailPane(paneW, paneH int) string {
 		statusBadges = append(statusBadges, styleMuted.Render("○ unmounted"))
 	}
 	if nv.TabOpen {
-		statusBadges = append(statusBadges, styleBadge.Render("● zellij tab active"))
+		switch m.state.MuxName {
+		case mux.BackendHerdr:
+			statusBadges = append(statusBadges, styleBadge.Render("● herdr workspace active"))
+		case mux.BackendHerdrApp:
+			statusBadges = append(statusBadges, styleBadge.Render("● herdr-app space active"))
+		default:
+			statusBadges = append(statusBadges, styleBadge.Render("● zellij tab active"))
+		}
 	} else {
-		statusBadges = append(statusBadges, styleMuted.Render("○ tab closed"))
+		switch m.state.MuxName {
+		case mux.BackendHerdr:
+			statusBadges = append(statusBadges, styleMuted.Render("○ workspace closed"))
+		case mux.BackendHerdrApp:
+			statusBadges = append(statusBadges, styleMuted.Render("○ space closed"))
+		default:
+			statusBadges = append(statusBadges, styleMuted.Render("○ tab closed"))
+		}
 	}
 	if nv.Git.Branch != "" {
 		statusBadges = append(statusBadges, styleMuted.Render("git:"+nv.Git.Branch))

@@ -45,6 +45,8 @@ type Server struct {
 	SessionPaths sessions.Paths
 
 	mu                  sync.RWMutex
+	muxLauncherDir      string
+	configModTime       time.Time
 	mounts              map[string]*delta.MountProcess
 	mounting            map[string]*inflightMount
 	mountErrs           map[string]string
@@ -88,6 +90,76 @@ func NewServer(version string, st *store.Store, cfg config.Config, deltaClient *
 		shutdownCh:          make(chan struct{}),
 		titleSyncLast:       make(map[string]string),
 	}
+}
+
+// EnableConfigMuxReload allows the daemon to swap its MuxDriver in-memory whenever
+// mux or session settings change in config.toml, without restarting active Delta mounts.
+func (s *Server) EnableConfigMuxReload(launcherDir string) {
+	s.mu.Lock()
+	s.muxLauncherDir = strings.TrimSpace(launcherDir)
+	if info, err := os.Stat(config.ConfigPath()); err == nil {
+		s.configModTime = info.ModTime()
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) currentMux() mux.MuxDriver {
+	s.mu.RLock()
+	launcherDir := s.muxLauncherDir
+	lastMod := s.configModTime
+	drv := s.Mux
+	s.mu.RUnlock()
+
+	if launcherDir == "" {
+		return drv
+	}
+
+	info, err := os.Stat(config.ConfigPath())
+	if err != nil {
+		return drv
+	}
+	if !info.ModTime().After(lastMod) {
+		return drv
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		return drv
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !info.ModTime().After(s.configModTime) {
+		return s.Mux
+	}
+	s.configModTime = info.ModTime()
+	oldBackend := s.Config.EffectiveMux()
+	oldSession := s.Config.EffectiveMuxSession()
+	s.Config = cfg
+	newBackend := cfg.EffectiveMux()
+	newSession := cfg.EffectiveMuxSession()
+	if newBackend != oldBackend || newSession != oldSession {
+		if newDrv, dErr := mux.NewDriver(newBackend, newSession, s.muxLauncherDir); dErr == nil {
+			s.Mux = newDrv
+			log.Printf("reloaded mux driver: %s (session=%s)", newDrv.Name(), newDrv.Session())
+		} else {
+			log.Printf("skip mux driver reload: %v", dErr)
+		}
+	}
+	return s.Mux
+}
+
+func (s *Server) noActiveSessionNotice() string {
+	drv := s.currentMux()
+	if drv != nil {
+		switch drv.Name() {
+		case mux.BackendHerdr:
+			return "No active Herdr session — run `delta-mux` to attach and open workspaces."
+		case mux.BackendHerdrApp:
+			return "No active Herdr.app window — run `delta-mux` (or open Herdr.app) to open spaces."
+		}
+	}
+	return "No active Zellij session — run `delta-mux` to attach and open tabs."
 }
 
 func (s *Server) daemonBaseContext() context.Context {
@@ -137,13 +209,14 @@ func (s *Server) syncNodeTabName(ctx context.Context, node *store.WorktreeNode) 
 	}
 	oldTabName := node.TabName
 	oldTabID := node.TabID
-	if s.Mux == nil || (oldTabName == "" && oldTabID == "") {
+	drv := s.currentMux()
+	if drv == nil || (oldTabName == "" && oldTabID == "") {
 		node.TabName = desired
 		return true
 	}
 	tabCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	handle, err := s.Mux.RenameTab(tabCtx, mux.TabHandle{Name: oldTabName, ID: oldTabID}, desired)
+	handle, err := drv.RenameTab(tabCtx, mux.TabHandle{Name: oldTabName, ID: oldTabID}, desired)
 	if err != nil {
 		if !s.isTabOpen(ctx, oldTabName) {
 			node.TabName = desired
@@ -441,9 +514,10 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	openTabs := map[string]bool{}
-	if s.Mux != nil {
+	drv := s.currentMux()
+	if drv != nil {
 		tabCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		if tabs, err := s.Mux.ListTabs(tabCtx); err == nil {
+		if tabs, err := drv.ListTabs(tabCtx); err == nil {
 			for _, t := range tabs {
 				openTabs[t] = true
 			}
@@ -526,9 +600,9 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	cfg := s.Config
 	s.mu.RUnlock()
 
-	muxName := cfg.Mux
-	if s.Mux != nil {
-		muxName = s.Mux.Name()
+	muxName := cfg.EffectiveMux()
+	if drv != nil {
+		muxName = drv.Name()
 	}
 
 	writeJSON(w, http.StatusOK, StateSnapshot{
@@ -536,6 +610,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		DataDir:           s.Store.DataDir(),
 		ConfigPath:        config.ConfigPath(),
 		MuxName:           muxName,
+		MuxSession:        cfg.EffectiveMuxSession(),
 		ZellijSession:     cfg.ZellijSession,
 		DefaultPreset:     cfg.DefaultPreset,
 		Theme:             cfg.Theme,
@@ -1496,7 +1571,8 @@ func (s *Server) openProjectPane(ctx context.Context, ref string, req OpenProjec
 	if node.Archived {
 		return ActionNodeResponse{}, fmt.Errorf("worktree %q is archived; unarchive it first", node.Name)
 	}
-	if s.Mux == nil {
+	drv := s.currentMux()
+	if drv == nil {
 		return ActionNodeResponse{}, fmt.Errorf("no terminal multiplexer configured")
 	}
 
@@ -1570,7 +1646,7 @@ func (s *Server) openProjectPane(ctx context.Context, ref string, req OpenProjec
 	env, _ := s.buildNodeEnv(node, cfg, dirsFile)
 	dataDir := s.Store.DataDir()
 
-	err = s.Mux.OpenPane(ctx, mux.PaneSpec{
+	err = drv.OpenPane(ctx, mux.PaneSpec{
 		NodeID:         node.ID,
 		TabName:        node.TabName,
 		TabID:          node.TabID,
@@ -1590,7 +1666,7 @@ func (s *Server) openProjectPane(ctx context.Context, ref string, req OpenProjec
 			return ActionNodeResponse{
 				Node:      s.buildNodeView(node, false),
 				TabOpened: false,
-				Notice:    "No active Zellij session — run `delta-mux` to attach and open tabs.",
+				Notice:    s.noActiveSessionNotice(),
 			}, nil
 		}
 		return ActionNodeResponse{}, fmt.Errorf("open pane for %s: %w", target.RepoName, err)
@@ -1782,7 +1858,7 @@ func (s *Server) focusWorktree(ctx context.Context, ref string, req FocusWorktre
 		resumeCmd = InjectExtraDirArgs(resumeCmd, extraDirs)
 
 		tabOpen := s.isTabOpen(ctx, node.TabName)
-		if tabOpen && req.OpenPaneIfTabOpen && s.Mux != nil {
+		if drv := s.currentMux(); tabOpen && req.OpenPaneIfTabOpen && drv != nil {
 			dirsFile := s.syncNodeDirsFile(node)
 			env, _ := s.buildNodeEnv(node, cfg, dirsFile)
 			env["WT_SESSION_ID"] = sid
@@ -1796,7 +1872,7 @@ func (s *Server) focusWorktree(ctx context.Context, ref string, req FocusWorktre
 			} else {
 				paneName = "resume"
 			}
-			if err := s.Mux.OpenPane(ctx, mux.PaneSpec{
+			if err := drv.OpenPane(ctx, mux.PaneSpec{
 				NodeID:         node.ID,
 				TabName:        node.TabName,
 				TabID:          node.TabID,
@@ -1815,7 +1891,7 @@ func (s *Server) focusWorktree(ctx context.Context, ref string, req FocusWorktre
 					return ActionNodeResponse{
 						Node:      s.buildNodeView(node, false),
 						TabOpened: false,
-						Notice:    "No active Zellij session — run `delta-mux` to attach and open tabs.",
+						Notice:    s.noActiveSessionNotice(),
 					}, nil
 				}
 				return ActionNodeResponse{}, fmt.Errorf("open resume pane: %w", err)
@@ -1845,7 +1921,7 @@ func (s *Server) focusWorktree(ctx context.Context, ref string, req FocusWorktre
 	// Explicit new session path (skip in-tab resume prompt on this initial launch).
 	if req.NewSession {
 		tabOpen := s.isTabOpen(ctx, node.TabName)
-		if tabOpen && req.OpenPaneIfTabOpen && s.Mux != nil {
+		if drv := s.currentMux(); tabOpen && req.OpenPaneIfTabOpen && drv != nil {
 			_, preset := cfg.ResolvePreset(node.RepoPath, node.Preset)
 			cmdStr := InjectExtraDirArgs(preset.Command, node.ExtraMountDirs())
 			dirsFile := s.syncNodeDirsFile(node)
@@ -1858,7 +1934,7 @@ func (s *Server) focusWorktree(ctx context.Context, ref string, req FocusWorktre
 			if paneName == "" {
 				paneName = "session"
 			}
-			if err := s.Mux.OpenPane(ctx, mux.PaneSpec{
+			if err := drv.OpenPane(ctx, mux.PaneSpec{
 				NodeID:           node.ID,
 				TabName:          node.TabName,
 				TabID:            node.TabID,
@@ -1878,7 +1954,7 @@ func (s *Server) focusWorktree(ctx context.Context, ref string, req FocusWorktre
 					return ActionNodeResponse{
 						Node:      s.buildNodeView(node, false),
 						TabOpened: false,
-						Notice:    "No active Zellij session — run `delta-mux` to attach and open tabs.",
+						Notice:    s.noActiveSessionNotice(),
 					}, nil
 				}
 				return ActionNodeResponse{}, fmt.Errorf("open new session pane: %w", err)
@@ -2350,8 +2426,8 @@ func (s *Server) unmountWorktree(ctx context.Context, ref string) (ActionNodeRes
 	if !ok {
 		return ActionNodeResponse{}, fmt.Errorf("worktree %q not found", ref)
 	}
-	if s.Mux != nil && (node.TabName != "" || node.TabID != "") {
-		_ = s.Mux.CloseTab(ctx, mux.TabHandle{Name: node.TabName, ID: node.TabID})
+	if drv := s.currentMux(); drv != nil && (node.TabName != "" || node.TabID != "") {
+		_ = drv.CloseTab(ctx, mux.TabHandle{Name: node.TabName, ID: node.TabID})
 	}
 	s.stopMount(node.ID)
 
@@ -2498,11 +2574,11 @@ func (s *Server) archiveWorktree(ctx context.Context, ref string) (ActionNodeRes
 	nodesToArchive = append(nodesToArchive, localDescendants...)
 	nodesToArchive = append(nodesToArchive, node)
 
-	// 1. Close open Zellij tabs sequentially.
-	if s.Mux != nil {
+	// 1. Close open multiplexer tabs/workspaces sequentially.
+	if drv := s.currentMux(); drv != nil {
 		for _, n := range nodesToArchive {
 			if n.TabName != "" || n.TabID != "" {
-				_ = s.Mux.CloseTab(ctx, mux.TabHandle{Name: n.TabName, ID: n.TabID})
+				_ = drv.CloseTab(ctx, mux.TabHandle{Name: n.TabName, ID: n.TabID})
 			}
 		}
 	}
@@ -2690,12 +2766,13 @@ func (s *Server) isMounted(nodeID string) bool {
 }
 
 func (s *Server) isTabOpen(ctx context.Context, tabName string) bool {
-	if s.Mux == nil || tabName == "" {
+	drv := s.currentMux()
+	if drv == nil || tabName == "" {
 		return false
 	}
 	tabCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	tabs, err := s.Mux.ListTabs(tabCtx)
+	tabs, err := drv.ListTabs(tabCtx)
 	if err != nil {
 		return false
 	}
@@ -2907,7 +2984,8 @@ func (s *Server) openNodeTab(ctx context.Context, node store.WorktreeNode, isFor
 }
 
 func (s *Server) openNodeTabWithOptions(ctx context.Context, node store.WorktreeNode, opts tabOpenOptions) (bool, store.WorktreeNode, string) {
-	if s.Mux == nil {
+	drv := s.currentMux()
+	if drv == nil {
 		return false, node, ""
 	}
 	s.mu.RLock()
@@ -2946,7 +3024,7 @@ func (s *Server) openNodeTabWithOptions(ctx context.Context, node store.Worktree
 		currentProj = filepath.Base(workDir)
 	}
 
-	handle, err := s.Mux.EnsureTab(ctx, mux.TabSpec{
+	handle, err := drv.EnsureTab(ctx, mux.TabSpec{
 		NodeID:           node.ID,
 		TabName:          node.TabName,
 		TabID:            node.TabID,
@@ -2964,7 +3042,7 @@ func (s *Server) openNodeTabWithOptions(ctx context.Context, node store.Worktree
 	})
 	if err != nil {
 		if errors.Is(err, mux.ErrNoActiveSession) {
-			return false, node, "No active Zellij session — run `delta-mux` to attach and open tabs."
+			return false, node, s.noActiveSessionNotice()
 		}
 		return false, node, fmt.Sprintf("tab open warning: %v", err)
 	}

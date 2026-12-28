@@ -6,11 +6,11 @@
 [![Release](https://img.shields.io/github/v/release/FinleyGe/delta-mux)](https://github.com/FinleyGe/delta-mux/releases)
 [![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 
-轻量级 **Bubbletea TUI + Zellij** [Delta](https://delta.dev) Worktree 管理器 —— 为在终端里并行运行多个 Coding Agent（`agy`、`claude`、`codex`、`omp` 或原生 shell）打造，支持独立时间线与多仓库联合开发。
+轻量级 **Bubbletea TUI + Zellij / Herdr / Herdr.app** [Delta](https://delta.dev) Worktree 管理器 —— 为在终端里并行运行多个 Coding Agent（`agy`、`claude`、`codex`、`omp` 或原生 shell）打造，支持独立时间线与多仓库联合开发。
 
 ![delta-mux demo](docs/demo.gif)
 
-灵感来自 Delta 的侧边栏，并严格遵循一条原则：**侧边栏中的每一个条目，都是一个独立的 Delta Worktree 时间线**（`#t=<timeline>`），由后台守护进程托管本地挂载，并在专属 Zellij Tab 中原生运行你的 Agent 或 Shell。
+灵感来自 Delta 的侧边栏，并严格遵循一条原则：**侧边栏中的每一个条目，都是一个独立的 Delta Worktree 时间线**（`#t=<timeline>`），由后台守护进程托管本地挂载，并在专属的 **Zellij Tab**（默认）、**Herdr TUI Workspace**（`mux = "herdr"`）或 **Herdr.app Space**（`mux = "herdr-app"`）中原生运行你的 Agent 或 Shell。
 
 ## 核心特性
 
@@ -25,7 +25,10 @@
 ## 环境要求
 
 - [Delta CLI](https://delta.dev)（`PATH` 中存在 `delta` 或 `/Applications/Delta.app/Contents/MacOS/delta`）
-- [Zellij](https://zellij.dev)（`brew install zellij`）
+- 任一支持的终端复用器：
+  - [Zellij](https://zellij.dev)（`brew install zellij`）—— 默认后端（`mux = "zellij"`）
+  - [Herdr TUI](https://herdr.dev)（`brew install herdr`）—— 可选后端（`mux = "herdr"`，`1 worktree = 1 Herdr workspace`）
+  - [Herdr.app](https://herdr.dev)（`herdr-app` + `herdr-core`）—— 可选后端（`mux = "herdr-app"`，`1 worktree = 1 Herdr.app space`）
 - Go 1.24+（仅在通过 `go install` 或源码编译时需要）
 
 ## 安装
@@ -110,6 +113,25 @@ default_mode "locked"
 
 也可以随时运行 `delta-mux doctor` 检查当前悬浮窗快捷键状态以及 Zellij 配置是否已开启 `default_mode "locked"`。
 
+### Herdr 后端（可选：`herdr` 终端版与 `herdr-app` 桌面版）
+
+如需将后端切换为 **Herdr TUI**（`herdr`）或 **Herdr 桌面版**（`Herdr.app` / `herdr-app`），在 `~/.config/delta-mux/config.toml` 中配置 `mux` 即可：
+
+```toml
+# 选项 1：终端版 Herdr TUI（1 worktree = 1 Herdr workspace）
+mux = "herdr"
+herdr_session = "delta-mux" # 或设为 "default" 以使用 Herdr 默认会话
+toggle_tui_key = "Ctrl \\"  # 自动转换为 Herdr 弹窗快捷键 "ctrl+backslash"
+
+# 选项 2：桌面版 Herdr.app（1 worktree = 1 Herdr.app space）
+# mux = "herdr-app"
+# herdr_app_home = "~/.config/herdr-app" # 可选，覆盖 HERDR_APP_HOME
+```
+
+- **Herdr TUI（`mux = "herdr"`）**：通过 Herdr 本地 Unix Socket NDJSON API 将每个 Delta 工作区映射为独立 Workspace；保持原生 `~/.config/herdr/config.toml` 只读不动，启动时经 `HERDR_CONFIG_PATH` 自动注入原生模态 `popup` 呼出快捷键。
+- **Herdr.app（`mux = "herdr-app"`）**：通过 `herdr-app.sock` 驱动已打开的 Herdr 桌面窗口（`space.new` / `space.select` / `space.rename` / `space.close` / `terminal.open`），不修改 `~/.config/herdr-app/keys.json`（运行 `delta-mux doctor` 可获取可直接粘贴的全局快捷键片段）。
+- **热切换后端**：修改 `config.toml` 中的 `mux`、`herdr_session` 或 `herdr_app_home` 会由守护进程自动热更新，无需重启或卸载已有的 Delta 挂载。
+
 ## 常用 CLI 命令
 
 ```bash
@@ -153,9 +175,11 @@ delta-mux completion fish > ~/.config/fish/completions/delta-mux.fish
 在 TUI 中按 `s`（或 `,`）可直接修改默认预设、各预设启动命令及主题；也可以通过 `delta-mux config show` / `delta-mux config edit` / `delta-mux config init` 管理：
 
 ```toml
-mux = "zellij"
+mux = "zellij" # "zellij" | "herdr" | "herdr-app"
 zellij_session = "delta-mux"
-toggle_tui_key = "Ctrl \\" # Zellij 悬浮 TUI 快捷键（设为空 "" 可关闭自动注入）
+# herdr_session = "delta-mux" # 当 mux = "herdr" 时生效（设为 "default" 可连接 Herdr 默认会话）
+# herdr_app_home = "~/.config/herdr-app" # 当 mux = "herdr-app" 时的可选目录覆盖
+toggle_tui_key = "Ctrl \\" # Zellij 悬浮窗 / Herdr 弹窗快捷键（设为空 "" 可关闭自动注入）
 default_preset = "agy"
 resume_policy = "ask" # "ask" | "last" | "new"
 

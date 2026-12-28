@@ -6,11 +6,11 @@ English | [简体中文](README.zh-CN.md)
 [![Release](https://img.shields.io/github/v/release/FinleyGe/delta-mux)](https://github.com/FinleyGe/delta-mux/releases)
 [![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 
-A lightweight **Bubbletea TUI + Zellij** worktree manager for [Delta](https://delta.dev) — built for running parallel coding agents (`agy`, `claude`, `codex`, `omp`, or your shell) in isolated, multi-repo worktrees.
+A lightweight **Bubbletea TUI + Zellij / Herdr / Herdr.app** worktree manager for [Delta](https://delta.dev) — built for running parallel coding agents (`agy`, `claude`, `codex`, `omp`, or your shell) in isolated, multi-repo worktrees.
 
 ![delta-mux demo](docs/demo.gif)
 
-Inspired by Delta's threads sidebar, with one strict rule: **every sidebar item is its own independent Delta worktree timeline** (`#t=<timeline>`), mounted locally by a background supervisor daemon and opened in a dedicated Zellij tab.
+Inspired by Delta's threads sidebar, with one strict rule: **every sidebar item is its own independent Delta worktree timeline** (`#t=<timeline>`), mounted locally by a background supervisor daemon and opened in a dedicated **Zellij tab** (default), **Herdr TUI workspace** (`mux = "herdr"`), or **Herdr.app Space** (`mux = "herdr-app"`).
 
 ## Features
 
@@ -25,7 +25,10 @@ Inspired by Delta's threads sidebar, with one strict rule: **every sidebar item 
 ## Requirements
 
 - [Delta CLI](https://delta.dev) (`delta` on `PATH` or `/Applications/Delta.app/Contents/MacOS/delta`)
-- [Zellij](https://zellij.dev) (`brew install zellij`)
+- A supported terminal multiplexer:
+  - [Zellij](https://zellij.dev) (`brew install zellij`) — default (`mux = "zellij"`)
+  - [Herdr TUI](https://herdr.dev) (`brew install herdr`) — optional (`mux = "herdr"`, maps `1 worktree = 1 Herdr workspace`)
+  - [Herdr.app](https://herdr.dev) (`herdr-app` + `herdr-core`) — optional (`mux = "herdr-app"`, maps `1 worktree = 1 Herdr.app space`)
 - Go 1.24+ (only if installing with `go install` or building from source)
 
 ## Install
@@ -110,6 +113,25 @@ default_mode "locked"
 
 Run `delta-mux doctor` anytime to inspect the floating hotkey status and check whether `default_mode "locked"` is active in your Zellij config.
 
+### Herdr Backends (Optional: `herdr` TUI & `herdr-app` Desktop)
+
+To switch from Zellij to **Herdr TUI** (`herdr`) or **Herdr Desktop** (`Herdr.app` / `herdr-app`), set `mux` in `~/.config/delta-mux/config.toml`:
+
+```toml
+# Option 1: Terminal Herdr TUI (1 worktree = 1 Herdr workspace)
+mux = "herdr"
+herdr_session = "delta-mux" # or "default" to use Herdr's default session
+toggle_tui_key = "Ctrl \\"  # auto-normalized to "ctrl+backslash" for Herdr popup
+
+# Option 2: Native Herdr.app desktop window (1 worktree = 1 Herdr.app space)
+# mux = "herdr-app"
+# herdr_app_home = "~/.config/herdr-app" # optional HERDR_APP_HOME override
+```
+
+- **Herdr TUI (`mux = "herdr"`)**: opens each Delta worktree as a Herdr workspace via Herdr's local Unix socket NDJSON API, keeps `~/.config/herdr/config.toml` read-only, and injects `toggle_tui_key` as a native modal `popup` via `HERDR_CONFIG_PATH`.
+- **Herdr.app (`mux = "herdr-app"`)**: drives the open Herdr desktop window via `herdr-app.sock` (`space.new` / `space.select` / `space.rename` / `space.close` / `terminal.open`), leaving `~/.config/herdr-app/keys.json` untouched (run `delta-mux doctor` for a ready-to-paste global shortcut snippet).
+- **Live Backend Reload**: editing `mux`, `herdr_session`, or `herdr_app_home` in `config.toml` takes effect automatically without restarting your active Delta mounts.
+
 ## CLI Reference
 
 ```bash
@@ -155,9 +177,11 @@ delta-mux completion fish > ~/.config/fish/completions/delta-mux.fish
 Press `s` (or `,`) inside the TUI to edit the default preset, per-preset startup commands, and theme, or run `delta-mux config show` / `delta-mux config edit` / `delta-mux config init`:
 
 ```toml
-mux = "zellij"
+mux = "zellij" # "zellij" | "herdr" | "herdr-app"
 zellij_session = "delta-mux"
-toggle_tui_key = "Ctrl \\" # Zellij floating TUI hotkey (set "" to disable auto-injection)
+# herdr_session = "delta-mux" # Used when mux = "herdr" (set "default" for Herdr's default session)
+# herdr_app_home = "~/.config/herdr-app" # Optional override when mux = "herdr-app"
+toggle_tui_key = "Ctrl \\" # Floating/popup TUI hotkey for Zellij or Herdr TUI (set "" to disable auto-injection)
 default_preset = "agy"
 resume_policy = "ask" # "ask" | "last" | "new"
 

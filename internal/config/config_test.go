@@ -395,3 +395,66 @@ func TestToggleTUIKeyDefaultsAndDisableRoundTrip(t *testing.T) {
 		t.Fatal("expected error saving toggle_tui_key with newline")
 	}
 }
+
+func TestMuxBackendAndHerdrSessionConfig(t *testing.T) {
+	def := DefaultConfig()
+	if def.EffectiveMux() != MuxZellij {
+		t.Fatalf("expected default mux=zellij, got %q", def.EffectiveMux())
+	}
+	if def.EffectiveMuxSession() != "delta-mux" {
+		t.Fatalf("expected default mux session=delta-mux, got %q", def.EffectiveMuxSession())
+	}
+
+	path := filepath.Join(t.TempDir(), "herdr.toml")
+	content := `
+mux = "Herdr"
+herdr_session = "agents"
+`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFrom(path)
+	if err != nil {
+		t.Fatalf("LoadFrom herdr.toml failed: %v", err)
+	}
+	if cfg.EffectiveMux() != MuxHerdr {
+		t.Fatalf("expected EffectiveMux=herdr, got %q", cfg.EffectiveMux())
+	}
+	if cfg.EffectiveHerdrSession() != "agents" || cfg.EffectiveMuxSession() != "agents" {
+		t.Fatalf("expected herdr session=agents, got herdr=%q mux=%q", cfg.EffectiveHerdrSession(), cfg.EffectiveMuxSession())
+	}
+
+	if err := SaveTo(path, cfg); err != nil {
+		t.Fatalf("SaveTo herdr config failed: %v", err)
+	}
+	reloaded, err := LoadFrom(path)
+	if err != nil {
+		t.Fatalf("reload herdr config failed: %v", err)
+	}
+	if reloaded.EffectiveMux() != MuxHerdr || reloaded.EffectiveHerdrSession() != "agents" {
+		t.Fatalf("round-trip lost herdr settings: %+v", reloaded)
+	}
+
+	// herdr-app backend and herdr_app_home round-trip cleanly.
+	appCfg := cfg
+	appCfg.Mux = MuxHerdrApp
+	appCfg.HerdrAppHome = "~/custom-herdr-app"
+	if err := SaveTo(path, appCfg); err != nil {
+		t.Fatalf("SaveTo herdr-app config failed: %v", err)
+	}
+	reloadedApp, err := LoadFrom(path)
+	if err != nil {
+		t.Fatalf("reload herdr-app config failed: %v", err)
+	}
+	home, _ := os.UserHomeDir()
+	wantAppHome := filepath.Join(home, "custom-herdr-app")
+	if reloadedApp.EffectiveMux() != MuxHerdrApp || reloadedApp.EffectiveHerdrAppHome() != wantAppHome || reloadedApp.EffectiveMuxSession() != wantAppHome {
+		t.Fatalf("unexpected herdr-app config: %+v", reloadedApp)
+	}
+
+	bad := cfg
+	bad.Mux = "screen"
+	if err := SaveTo(path, bad); err == nil {
+		t.Fatal("expected error saving invalid mux backend")
+	}
+}

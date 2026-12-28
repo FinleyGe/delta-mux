@@ -1142,3 +1142,63 @@ func TestEditModalAndArchiveToggleAndSessionHide(t *testing.T) {
 		t.Fatalf("expected cursor clamped to 0 when sessions cleared, got %d", rm.cursor)
 	}
 }
+
+func TestHerdrPopupToggleQuitAndLabels(t *testing.T) {
+	m := New(Options{
+		DataDir:       t.TempDir(),
+		CloseOnSelect: true,
+		ToggleTUIKey:  `Ctrl \`,
+	})
+	m.width = 110
+	m.height = 34
+	updated, _ := m.Update(stateLoadedMsg{
+		state: daemon.StateSnapshot{
+			MuxName: "herdr",
+			Nodes:   sampleNodes(),
+		},
+	})
+	m = updated.(Model)
+
+	// Active worktree detail renders Herdr workspace badge rather than Zellij tab.
+	view := m.View()
+	if !strings.Contains(view, "herdr workspace active") {
+		t.Fatalf("expected 'herdr workspace active' in detail view, got:\n%s", view)
+	}
+
+	// Help modal shows Herdr tips when mux is herdr.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	m = updated.(Model)
+	helpView := m.View()
+	if !strings.Contains(helpView, "Herdr") || !strings.Contains(helpView, "1 worktree = 1 Herdr workspace") {
+		t.Fatalf("expected Herdr section in help modal, got:\n%s", helpView)
+	}
+
+	// Pressing Ctrl+\ (matching ToggleTUIKey) quits cleanly even while a modal is open.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlBackslash})
+	if cmd == nil {
+		t.Fatal("expected tea.Quit command on ToggleTUIKey press")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg on Ctrl+\\, got %T", cmd())
+	}
+
+	// Herdr.app backend renders space badge and Herdr.app help section.
+	mApp := New(Options{DataDir: t.TempDir()})
+	mApp.width = 110
+	mApp.height = 34
+	updated, _ = mApp.Update(stateLoadedMsg{
+		state: daemon.StateSnapshot{
+			MuxName: "herdr-app",
+			Nodes:   sampleNodes(),
+		},
+	})
+	mApp = updated.(Model)
+	if v := mApp.View(); !strings.Contains(v, "herdr-app space active") {
+		t.Fatalf("expected 'herdr-app space active' in detail view, got:\n%s", v)
+	}
+	updated, _ = mApp.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	mApp = updated.(Model)
+	if hv := mApp.View(); !strings.Contains(hv, "Herdr.app") || !strings.Contains(hv, "1 worktree = 1 Herdr.app space") {
+		t.Fatalf("expected Herdr.app section in help modal, got:\n%s", hv)
+	}
+}

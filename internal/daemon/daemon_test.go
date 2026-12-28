@@ -1825,3 +1825,68 @@ func TestCollectLocalDescendantsCycleSafe(t *testing.T) {
 	}
 }
 
+func TestDaemonDynamicMuxReload(t *testing.T) {
+	dataDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	t.Setenv("DELTA_MUX_CONFIG", cfgPath)
+
+	cfg := config.DefaultConfig()
+	if err := config.SaveTo(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcherDir := store.LauncherDir(dataDir)
+	initialDrv := mux.NewZellijDriver("/bin/true", cfg.ZellijSession, launcherDir)
+	srv := NewServer("test", st, cfg, nil, initialDrv)
+	srv.EnableConfigMuxReload(launcherDir)
+
+	if srv.currentMux().Name() != mux.BackendZellij {
+		t.Fatalf("expected initial mux=zellij, got %q", srv.currentMux().Name())
+	}
+	if !strings.Contains(srv.noActiveSessionNotice(), "Zellij") {
+		t.Fatalf("expected Zellij notice, got %q", srv.noActiveSessionNotice())
+	}
+
+	// Update config.toml to switch backend to Herdr and bump mtime so reload triggers immediately.
+	cfg.Mux = config.MuxHerdr
+	cfg.HerdrSession = "agents"
+	if err := config.SaveTo(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(cfgPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded := srv.currentMux()
+	if reloaded.Name() != mux.BackendHerdr {
+		t.Fatalf("expected reloaded mux=herdr, got %q", reloaded.Name())
+	}
+	if hd, ok := reloaded.(*mux.HerdrDriver); !ok || hd.Session() != "agents" {
+		t.Fatalf("expected HerdrDriver with session=agents, got %T (%v)", reloaded, reloaded)
+	}
+	if !strings.Contains(srv.noActiveSessionNotice(), "Herdr") {
+		t.Fatalf("expected Herdr notice after reload, got %q", srv.noActiveSessionNotice())
+	}
+
+	// Switch backend to Herdr.app and verify hot reload again.
+	cfg.Mux = config.MuxHerdrApp
+	if err := config.SaveTo(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	future2 := future.Add(2 * time.Second)
+	if err := os.Chtimes(cfgPath, future2, future2); err != nil {
+		t.Fatal(err)
+	}
+	reloadedApp := srv.currentMux()
+	if reloadedApp.Name() != mux.BackendHerdrApp {
+		t.Fatalf("expected reloaded mux=herdr-app, got %q", reloadedApp.Name())
+	}
+	if !strings.Contains(srv.noActiveSessionNotice(), "Herdr.app") {
+		t.Fatalf("expected Herdr.app notice after reload, got %q", srv.noActiveSessionNotice())
+	}
+}
+

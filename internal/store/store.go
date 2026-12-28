@@ -468,7 +468,7 @@ func HandoffDir(dataDir string) string {
 	return filepath.Join(dataDir, "handoffs")
 }
 
-// LauncherDir returns the directory storing generated Zellij tab launcher scripts.
+// LauncherDir returns the directory storing generated worktree launcher scripts.
 func LauncherDir(dataDir string) string {
 	return filepath.Join(dataDir, "launchers")
 }
@@ -477,6 +477,12 @@ func LauncherDir(dataDir string) string {
 // generated on startup when delta-mux injects the floating TUI toggle hotkey.
 func ZellijRuntimeConfigPath(dataDir string) string {
 	return filepath.Join(dataDir, "zellij.runtime.kdl")
+}
+
+// HerdrRuntimeConfigPath returns the runtime-merged Herdr config file path
+// generated on startup when delta-mux injects the popup TUI toggle hotkey.
+func HerdrRuntimeConfigPath(dataDir string) string {
+	return filepath.Join(dataDir, "herdr.runtime.toml")
 }
 
 // ShimDir returns the directory storing tab-local wrapper shims (e.g. agy, claude).
